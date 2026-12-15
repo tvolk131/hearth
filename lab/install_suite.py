@@ -13,7 +13,7 @@ import guest_suite
 import managed_suite
 import probe_kvm
 from control_suite import policy_request
-from install_failure import VerificationError, failure_record, require
+from install_failure import VerificationError, failure_record, require, service_diagnostics
 from install_release import (INPUT, SHA, VM_IDS, approve, fingerprint, fixture, install_plan,
                              read_release)
 
@@ -163,6 +163,22 @@ class Qualification:
 
     def read(self, command, **options):
         return json.loads(self.remote(command, **options).stdout)
+
+    def capture_services(self):
+        # Only the disposable guest can see these journals. Capture before
+        # lab.boot shuts it down. Preserve the original failure on SSH errors.
+        for unit in ("hearth-initialize.service", "hearth-host.service", "hearthd.service"):
+            try:
+                result = self.remote(
+                    f"systemctl show -p ExecStartPre,ExecStart,ExecStartPost {unit}; "
+                    f"journalctl -b --no-pager -o cat -n 60 -u {unit}",
+                    timeout=15, allow_failure=True)
+                (self.private / f"{unit}.log").write_text(result.stdout)
+                details = service_diagnostics(result.stdout)
+                if details:
+                    self.summary.setdefault("services", {})[unit] = details
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                break
 
     def expect_refusal(self, command, reason):
         result = self.remote(command, allow_failure=True, timeout=600)
@@ -625,7 +641,11 @@ def run(lab, timeout, archive, previous_archive, *, maintenance_only=False):
         with lab.boot(directory, nonce, data_disks=True, control_port=False, emulation=emulation) as process:
             case.process = process
             case.prepare(base)
-            case.exercise()
+            try:
+                case.exercise()
+            except (subprocess.SubprocessError, VerificationError, TimeoutError):
+                case.capture_services()
+                raise
             require(summary["nested_guest_boot_verified"] is (not maintenance_only)
                     and summary["managed_vm_lifecycle_verified"] is (not maintenance_only),
                     "incomplete lifecycle qualification")
@@ -645,6 +665,8 @@ def run(lab, timeout, archive, previous_archive, *, maintenance_only=False):
             traceback.print_exc(file=output)
             if isinstance(error, subprocess.SubprocessError):
                 print(getattr(error, "stderr", None), file=output)
+        if "services" in summary:
+            print(f"Packaged service diagnostics {json.dumps(summary['services'])}", flush=True)
         raise RuntimeError(f"Packaged installation failed {json.dumps(summary['failure'])}") from None
     summary["seconds"] = round(time.monotonic() - started, 1)
     summary["complete"] = True

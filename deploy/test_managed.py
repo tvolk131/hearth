@@ -27,6 +27,14 @@ def example():
 
 
 class ConfigTests(unittest.TestCase):
+    def test_refusal_site_traces_only_operator_lines(self):
+        try:
+            m.require(False, "private input")
+        except m.Refused as error:
+            self.assertRegex(m.refusal_site(error), r"^hearth_managed\.py lines [0-9]+$")
+        else:
+            self.fail("expected an operator refusal")
+
     def test_discovery_uses_read_only_commands_and_hashes_untrimmed_id(self):
         machine = b"12345678" * 4 + b"\n"
         results = {

@@ -173,18 +173,10 @@ jobs:
           done
           # This runner can use the packaged musl client directly.
           ln "$BIN_DIR/hearth" "$BIN_DIR/hearth-native"
-      - name: Authenticated controller and bootable guests against real Proxmox
-        timeout-minutes: 50
-        if: inputs.qualification != 'probe'
-        run: nix develop ./nix --command python3 lab/lab.py guest-test --linux-bin-dir "$BIN_DIR" --timeout 1800
-      # Use independent overlays. Collect both sets of failures even if the
-      # guest suite failed, but never continue a cancelled or broken build.
-      - name: Managed members, guest access, isolation and reclamation
-        if: "!cancelled() && steps.packages.outcome == 'success' && steps.kvm.outputs.supported == 'true'"
-        timeout-minutes: 50
-        run: nix develop ./nix --command python3 lab/lab.py managed-test --linux-bin-dir "$BIN_DIR" --timeout 1800
+      # Fail fast on packaged service startup before running the longer
+      # guest suites. Each stage gets an independent disposable overlay.
       - name: Packaged install, reboot, recovery, upgrade and rollback
-        if: "!cancelled() && steps.packages.outcome == 'success'"
+        if: inputs.qualification != 'probe'
         timeout-minutes: 65
         env:
           FILE: ${{ steps.packages.outputs.file }}
@@ -197,6 +189,14 @@ jobs:
           fi
           nix develop ./nix --command python3 lab/lab.py install-test --timeout 1800 \
             --archive "target/dist/$FILE" --previous-archive "target/lab-baseline/$FILE" "${options[@]}"
+      - name: Managed members, guest access, isolation and reclamation
+        if: inputs.qualification != 'probe' && steps.kvm.outputs.supported == 'true'
+        timeout-minutes: 50
+        run: nix develop ./nix --command python3 lab/lab.py managed-test --linux-bin-dir "$BIN_DIR" --timeout 1800
+      - name: Authenticated controller and bootable guests against real Proxmox
+        timeout-minutes: 50
+        if: inputs.qualification != 'probe'
+        run: nix develop ./nix --command python3 lab/lab.py guest-test --linux-bin-dir "$BIN_DIR" --timeout 1800
       - name: Verify qualification evidence against this candidate
         if: inputs.qualification != 'probe'
         env:

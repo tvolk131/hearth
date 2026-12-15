@@ -341,9 +341,19 @@ class DisposableLabTests(unittest.TestCase):
             self.spec = json.loads(data)
         elif command == suite.OP + " backup --scheduled":
             code, stderr = 1, "refused: scheduled backup outside approved window"
+        elif command.startswith("systemctl show -p ExecStartPre,"):
+            if self.fault == "no-journal":
+                raise subprocess.TimeoutExpired(command, 15)
+            if self.fault == "startup" and command.endswith("hearth-host.service"):
+                output = ("ExecStartPre={ argv[]=/secret/key ; code=exited ; status=1 }\n"
+                          "refused: hearth_managed.py lines 891,601,86: pvesh get failed (1): " + SERVER
+                          + "\nhearth-host.service: Control process exited, code=exited, status=1/FAILURE")
         elif command.startswith((suite.INSTALLER, suite.OP)):
             if self.fault == "operator" and " upgrade " in command:
                 code, stderr = 1, "refused: helper socket " + SERVER
+            elif self.fault in ("startup", "no-journal") and " install " in command and " --apply " in command:
+                code, stderr = 1, ("refused: hearth_managed.py lines 711,86: systemctl start failed (1): "
+                                   "Job for hearth-host.service failed " + SERVER)
             else:
                 output = self.operator(command.split("hearth_managed.py ")[1])
         elif command.startswith("zfs get -Hp -o value guid"):
@@ -514,6 +524,28 @@ class DisposableLabTests(unittest.TestCase):
         self.assertNotIn(SERVER, str(caught.exception))
         self.assertNotIn(SERVER, json.dumps(self.summary()))
         self.assertIn(SERVER, (self.directory / "private/failure.log").read_text())
+
+    def test_systemd_failure_reports_start_phase_without_journal_contents(self):
+        self.fault = "startup"
+        with self.assertRaisesRegex(RuntimeError, "install_apply"):
+            self.execute()
+        summary = self.summary()
+        self.assertEqual(summary["failure"]["operator_lines"], [[711, 86]])
+        self.assertIn("systemctl start", summary["failure"]["signals"])
+        details = summary["services"]["hearth-host.service"]
+        self.assertEqual(details["ExecStartPre"], 1)
+        self.assertEqual(details["operator_lines"], [[891, 601, 86]])
+        self.assertIn("pvesh get failed", details["signals"])
+        self.assertNotIn(SERVER, json.dumps(summary))
+        self.assertNotIn("/secret", json.dumps(summary))
+        self.assertIn(SERVER, (self.directory / "private/hearth-host.service.log").read_text())
+
+    def test_missing_journal_preserves_original_error(self):
+        self.fault = "no-journal"
+        with self.assertRaisesRegex(RuntimeError, "install_apply"):
+            self.execute()
+        self.assertEqual(self.summary()["failure"]["operator_lines"], [[711, 86]])
+        self.assertNotIn("services", self.summary())
 
     def test_failed_power_storage_exclusion(self):
         self.fault = "overlap"

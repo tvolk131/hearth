@@ -1,5 +1,6 @@
 """Allowlisted diagnostics for a CI summary. Raw exceptions stay in the private run tree."""
 from pathlib import Path
+import re
 import subprocess
 import traceback
 
@@ -51,6 +52,35 @@ def category(status, stderr):
     return "ssh_transport" if status == 255 else "command_failed"
 
 
+def service_diagnostics(text):
+    """Copy only source line numbers, fixed labels and systemd exit codes."""
+    text = str(text)
+    result = {}
+    sites = re.findall(r"hearth_managed\.py lines (\d{1,5}(?:,\d{1,5}){0,20}):", text)
+    if sites:
+        result["operator_lines"] = [list(map(int, row.split(","))) for row in dict.fromkeys(sites)]
+    codes = re.findall(r"code=(?:exited|killed), status=(\d{1,3})(?:/|\b)", text)
+    if codes:
+        result["exit_codes"] = sorted(set(map(int, codes)))
+    for phase in ("ExecStartPre", "ExecStart", "ExecStartPost"):
+        status = re.search(rf"^{phase}=.*?code=(?:exited|killed)\s*;\s*status=(\d{{1,3}})\b", text, re.M)
+        if status:
+            result[phase] = int(status[1])
+    labels = ("systemd-analyze verify", "systemd-run", "systemctl start", "systemctl stop",
+              "systemctl show", "systemctl daemon-reload", "systemctl enable",
+              "hearth-host.service", "hearthd.service", "hearth-initialize.service",
+              "hearth-backup.service", "hearth-backup.timer", "incomplete systemd response",
+              "failed at step", "failed to set up mount namespacing", "read-only file system",
+              "no such file or directory", "permission denied", "operation not permitted",
+              "address family not supported", "pvesh get failed", "zfs get failed", "zpool list failed",
+              "helper socket", "controller account lookup failed", "unexpected unit", "binding mismatch")
+    lower = text.lower()
+    matches = [label for label in labels if label in lower]
+    if matches:
+        result["signals"] = matches
+    return result
+
+
 def failure_record(error):
     frames = [{"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
               for frame in traceback.extract_tb(error.__traceback__)]
@@ -62,4 +92,5 @@ def failure_record(error):
     if isinstance(error, subprocess.CalledProcessError):
         record.update(operation=operation(error.cmd), status=error.returncode,
                       category=category(error.returncode, error.stderr))
+        record.update(service_diagnostics(error.stderr))
     return record

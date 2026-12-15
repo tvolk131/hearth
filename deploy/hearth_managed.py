@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 
 MIB = 1024 ** 2
@@ -55,6 +56,13 @@ class Busy(Refused):
 def require(condition, message):
     if not condition:
         raise Refused(message)
+
+
+def refusal_site(error):
+    """Identify the failing checks without disclosing argv or frame locals."""
+    lines = [str(line) for frame, line in traceback.walk_tb(error.__traceback__)
+             if frame.f_code.co_filename == __file__]
+    return "hearth_managed.py lines " + ",".join(lines)
 
 
 def unique(items):
@@ -1048,4 +1056,4 @@ if __name__ == "__main__":
         sys.stdout.buffer.write(encoded(main(sys.argv[1:])))
     except (Refused, ValueError, TypeError, KeyError, AttributeError, OSError,
             subprocess.SubprocessError) as error:
-        sys.exit(f"refused: {error}")
+        sys.exit(f"refused: {refusal_site(error)}: {error}")
