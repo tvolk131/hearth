@@ -416,12 +416,28 @@ def main():
 
     signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description="Disposable, loopback-only real Proxmox lab; never uses production SSH config")
-    parser.add_argument("command", choices=["build", "control-test", "guest-test", "managed-test"])
+    parser.add_argument("command", choices=["build", "control-test", "guest-test", "managed-test", "install-test"])
     parser.add_argument("--timeout", type=int, default=5400)
     parser.add_argument("--linux-bin-dir", type=pathlib.Path, help="Directory containing Linux hearthd and hearth-host binaries")
+    parser.add_argument("--archive", type=pathlib.Path, help="Candidate Linux release archive for install-test")
+    parser.add_argument("--previous-archive", type=pathlib.Path, help="Compatible Linux archive for upgrade and rollback")
+    parser.add_argument("--maintenance-only", action="store_true",
+                        help="Exercise packaged services on an empty sealed lab without a managed guest")
     parser.add_argument("--accel", choices=ACCELERATORS, default=os.environ.get("PVE_LAB_ACCEL", "auto"),
                         help="Outer QEMU accelerator: auto (KVM if /dev/kvm is usable, else TCG), kvm (no fallback) or tcg (force); default $PVE_LAB_ACCEL or auto")
     arguments = parser.parse_args()
+    if arguments.command == "install-test":
+        if arguments.linux_bin_dir:
+            parser.error("install-test uses packaged binaries only")
+        if not all(path and path.is_file() for path in (arguments.archive, arguments.previous_archive)):
+            parser.error("install-test requires existing --archive and --previous-archive files")
+        if arguments.archive.samefile(arguments.previous_archive):
+            parser.error("install-test needs two distinct release archives")
+        if arguments.accel == "tcg":
+            parser.error("install-test requires a KVM-accelerated Proxmox VM")
+        arguments.accel = "kvm"
+    elif arguments.archive or arguments.previous_archive or arguments.maintenance_only:
+        parser.error("--archive, --previous-archive and --maintenance-only require install-test")
     os.environ["PVE_LAB_ACCEL"] = arguments.accel
     HOME.mkdir(mode=0o700, exist_ok=True)
     HOME.chmod(0o700)
@@ -429,6 +445,10 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if arguments.command == "build":
             build(arguments.timeout)
+        elif arguments.command == "install-test":
+            import install_suite
+            install_suite.run(sys.modules[__name__], arguments.timeout, arguments.archive,
+                              arguments.previous_archive, maintenance_only=arguments.maintenance_only)
         else:
             import control_suite
             control_suite.run(sys.modules[__name__], arguments.timeout, arguments.linux_bin_dir,

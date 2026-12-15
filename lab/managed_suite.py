@@ -3,6 +3,7 @@ import json
 import re
 
 import guest_suite
+import probe_kvm
 from control_suite import policy_request
 
 
@@ -17,24 +18,11 @@ GUEST_POLICY = {**SMALL_POLICY, "budget_mib": 5120, "min_memory_budget_mib": 512
 
 
 def require_nested_kvm(remote):
-    # The actual managed helper pins kvm=1. Outer KVM alone does not prove
-    # that the disposable Proxmox kernel can run a hardware-accelerated VM.
-    probe = """import fcntl, os, pathlib
-flags = pathlib.Path('/proc/cpuinfo').read_text().split()
-if 'vmx' not in flags and 'svm' not in flags:
-    raise RuntimeError('missing VMX/SVM')
-fd = os.open('/dev/kvm', os.O_RDWR | os.O_CLOEXEC)
-try:
-    if fcntl.ioctl(fd, 0xAE00) != 12:
-        raise RuntimeError('unsupported KVM API')
-finally:
-    os.close(fd)
-"""
-    try:
-        remote("python3 -I -", input=probe, text=True, timeout=45)
-    except RuntimeError as error:
-        raise RuntimeError("managed-test requires nested KVM inside the disposable Proxmox VM "
-                           f"(VMX/SVM and /dev/kvm): {error}") from error
+    # Recheck in this overlay before provisioning the mirror. CI's initial
+    # probe booted a different kernel instance.
+    result = remote("python3 -I -", input=probe_kvm.PROBE, text=True, timeout=45)
+    if json.loads(result.stdout)["supported"] is not True:
+        raise RuntimeError("managed-test requires nested KVM inside the disposable Proxmox VM")
 
 
 def validate_pins(nonce, pool_guid, image_sha256):

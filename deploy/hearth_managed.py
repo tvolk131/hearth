@@ -26,6 +26,10 @@ BACKUPS = Path("/var/backups/hearth")
 CACHE = Path("/var/lib/pve-dev-images")
 SYSTEM = Path("/etc/systemd/system")
 SOCKET = Path("/run/hearth-host/host.sock")
+PROC = Path("/proc")
+KVM = Path("/dev/kvm")
+LAB_ID = Path("/etc/pve-dev-lab-id")
+LAB_BASE_ID = Path("/etc/pve-dev-lab-base-id")
 HOST = "hearth-host.service"
 DAEMON = "hearthd.service"
 TIMER = "hearth-backup.timer"
@@ -36,6 +40,8 @@ SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 SHA = re.compile(r"[0-9a-f]{64}")
 LABEL = re.compile(r"[a-z](?:[a-z0-9-]*[a-z0-9])?")
 CONTROLLER = ("state.redb", "initialized", "config.json", "identity.key")
+PLAN_PINS = ("unit_sha256", "operator_sha256", "admin_endpoint_id",
+             "network", "port", "exclusive_daily_backup_window", "lab_maintenance_only")
 
 
 class Refused(Exception):
@@ -54,7 +60,7 @@ def require(condition, message):
 def unique(items):
     obj = {}
     for key, value in items:
-        require(key not in obj, "duplicate JSON field")
+        require(key not in obj, "duplicate field")
         obj[key] = value
     return obj
 
@@ -71,14 +77,19 @@ def fingerprint(value):
     return hashlib.sha256(encoded(value)).hexdigest()
 
 
-def run(*argv, timeout=60, user=None):
-    credentials = {} if user is None else {"user": user[0], "group": user[1], "extra_groups": []}
+def run(*argv, timeout=60, user=None, allow_missing_unit=False):
+    # ExecStartPre/Post inherit Group=hearth for the helper socket. pmxcfs
+    # requires both UID and primary GID 0 for privileged PVE commands.
+    uid, gid = user if user is not None else (0, 0)
     result = subprocess.run(
         list(map(str, argv)), stdin=subprocess.DEVNULL, capture_output=True, text=True,
         timeout=timeout, env={"PATH": SAFE_PATH, "LANG": "C", "HOME": "/nonexistent" if user else "/root"},
-        cwd="/", **credentials,
+        cwd="/", user=uid, group=gid, extra_groups=[],
     )
-    if result.returncode:
+    # Some systemctl versions report LSB "unknown service" even when show
+    # printed the requested properties. Only fresh-host probes accept that.
+    if result.returncode and not (allow_missing_unit and argv[:2] == ("systemctl", "show")
+                                  and result.returncode == 4):
         raise Refused(f"{Path(argv[0]).name} {argv[1]} failed ({result.returncode}): "
                       f"{result.stderr.strip()[:400]}")
     return result.stdout.strip()
@@ -116,11 +127,13 @@ def private(path, uid=0, directory=False):
 
 
 def read_json(path, uid=0):
-    private(path, uid)
+    before = private(path, uid)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         metadata = os.fstat(f.fileno())
-        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == uid and
-                metadata.st_size <= 65536, f"invalid JSON source {path}")
+        require(os.path.samestat(before, metadata) and stat.S_ISREG(metadata.st_mode)
+                and metadata.st_uid == uid and metadata.st_nlink == 1
+                and not metadata.st_mode & 0o077 and metadata.st_size <= 65536,
+                f"invalid JSON source {path}")
         return decode(f.read(65537))
 
 
@@ -196,7 +209,7 @@ def check_network(network):
     return sorted(ids)
 
 
-def managed_config(spec, root_guid):
+def managed_config(spec, root_guid, *, lab_maintenance_only=False):
     """Validate all operator fields before the first effect. Derive authority-only fields here."""
     spec = {"admin_only_mutations": True, "exclusive_daily_backup_window": False, **spec}
     fields(spec, "environment node pool pool_guid machine_id_sha256 admin_endpoint_id network port "
@@ -249,7 +262,17 @@ def managed_config(spec, root_guid):
     checksum = image["image_sha256"]
     require(SHA.fullmatch(checksum), "invalid image pin")
     size = number(image["min_disk_mib"], 4096, limits["disk_mib"], "image minimum")
-    require(size + 4 + (size + 19) // 20 <= limits["budget_mib"], "image exceeds charged budget")
+    if lab_maintenance_only:
+        require(spec["node"] == "pve-lab" and spec["pool"] == "labpool" and
+                spec["network"] == "loopback" and spec["admin_only_mutations"] is True,
+                "lab maintenance requires pve-lab, labpool, loopback and admin-only mutations")
+        # Both workers pin these ceilings. Managed creation requires this
+        # image and charges strictly more than its minimum disk, even for
+        # the admin and after any otherwise permitted account policy edit.
+        spec["limits"] = dict(limits, disk_mib=size, budget_mib=size)
+        spec["admin_policy"] = dict(policy, budget_mib=min(policy["budget_mib"], size))
+    else:
+        require(size + 4 + (size + 19) // 20 <= limits["budget_mib"], "image exceeds charged budget")
     label(image["default_user"], 32)
     for key, maximum in (("label", 80), ("os_version", 32)):
         require(image[key].isprintable() and 0 < len(image[key].encode()) <= maximum,
@@ -315,7 +338,27 @@ def discover():
     }
 
 
-def host_checks(config, facts, fresh):
+def lab_seal(config, facts, network):
+    binding = config["binding"]
+    scope = binding["scope"]
+    require(scope["node"] == facts["node"] == "pve-lab" and scope["pool"] == "labpool"
+            and network == "loopback" and binding["admin_only_mutations"] is True
+            and facts["vm_ids_in_use"] == [] and not binding["imported_vms"]
+            and not binding.get("adopted_vms") and len(binding["images"]) == 1
+            and scope["limits"]["budget_mib"] == scope["limits"]["disk_mib"]
+            == binding["images"][0]["min_disk_mib"], "unsafe lab maintenance scope or inventory")
+    for path in (LAB_ID, LAB_BASE_ID):
+        trusted(path)
+        require(private(path).st_size in (32, 33) and
+                re.fullmatch(rb"[0-9a-f]{32}\n?", path.read_bytes()), f"invalid lab marker {path}")
+    # seal.sh records the base identity before a new run gets its own nonce.
+    require(LAB_ID.read_text().strip() == config["environment"] ==
+            run("zfs", "get", "-Hp", "-o", "value", "org.pve-dev:lab", "labpool"),
+            "disposable lab identity mismatch")
+    return digest(LAB_BASE_ID)
+
+
+def host_checks(config, facts, fresh, *, network, lab_maintenance_only):
     binding = config["binding"]
     scope = binding["scope"]
     require(all(scope[k] == facts[k] for k in ("node", "machine_id_sha256")), "host identity drift")
@@ -326,8 +369,10 @@ def host_checks(config, facts, fresh):
             scope["memory_capacity_mib"] < facts["ram_mib"], "compute exceeds installed capacity")
     bridge = binding["guest_network"]["bridge"]
     require(bridge in facts["bridges_up"], "approved bridge missing or down")
+    seal = lab_seal(config, facts, network) if lab_maintenance_only else None
     if not fresh:
-        return
+        return seal
+    require(lab_maintenance_only or KVM.is_char_device(), "KVM missing")
     require(pool["available_mib"] >= scope["capacity_mib"] + 1024, "insufficient unreserved space")
     require(set(scope["vm_ids"]).isdisjoint(facts["vm_ids_in_use"]), "VMID in use")
     root = scope["root_dataset"]
@@ -344,6 +389,7 @@ def host_checks(config, facts, fresh):
     known = {a["local"] for link in local for a in link["addr_info"]}
     known.update(n["dst"] for n in decode(run("ip", "-j", "-4", "neigh", "show", "dev", bridge)))
     require(known.isdisjoint(binding["guest_network"]["addresses"].values()), "guest IP in use")
+    return seal
 
 
 def quiescent(node):
@@ -414,9 +460,10 @@ def unit_hashes(directory):
     return result
 
 
-def properties(unit, *keys):
-    output = run("systemctl", "show", unit, "--all", "--property=" + ",".join(keys))
-    values = dict(line.split("=", 1) for line in output.splitlines())
+def properties(unit, *keys, allow_missing=False):
+    output = run("systemctl", "show", "--all", "--property=" + ",".join(keys), unit,
+                 allow_missing_unit=allow_missing)
+    values = unique(line.split("=", 1) for line in output.splitlines())
     require(values.keys() == set(keys), f"incomplete systemd response for {unit}")
     return values
 
@@ -429,6 +476,13 @@ def check_units():
                 f"unexpected unit, drop-in or pending reload for {name}")
 
 
+def check_account_tools():
+    # These are the absolute paths used by useradd and the Rust helper.
+    for path in (Path("/usr/sbin/nologin"), Path("/usr/bin/id")):
+        trusted(path)
+        require(os.access(path, os.X_OK), f"missing executable {path}")
+
+
 def new_host():
     for path in (ETC, LIB, STATE, BACKUPS, SOCKET.parent):
         trusted(path.parent, directory=True)
@@ -437,7 +491,7 @@ def new_host():
     for name in (*UNITS, INIT):
         absent(SYSTEM / name)
         absent(SYSTEM / (name + ".d"))
-        props = properties(name, "LoadState", "ActiveState")
+        props = properties(name, "LoadState", "ActiveState", allow_missing=True)
         require(props == {"LoadState": "not-found", "ActiveState": "inactive"},
                 f"existing systemd unit {name}")
     for lookup in (pwd.getpwnam, grp.getgrnam):
@@ -446,21 +500,20 @@ def new_host():
         except KeyError:
             continue
         raise Refused("existing hearth account or group")
-    require(Path("/dev/kvm").is_char_device(), "KVM missing")
     require(run("systemctl", "is-active", "pve-cluster.service") == "active", "pmxcfs unavailable")
     for cmd in ("pvesh", "pvesm", "qm", "zfs", "zpool", "qemu-img", "systemd-run",
                 "systemd-analyze", "useradd", "groupadd", "ip", "ss", "ps"):
         require(shutil.which(cmd, path=SAFE_PATH), f"missing {cmd}")
-    require(Path("/usr/sbin/nologin").is_file(), "missing nologin shell")
-    require(os.access("/usr/bin/id", os.X_OK), "missing /usr/bin/id")
+    check_account_tools()
 
 
-def install_plan(spec, directory):
-    config = managed_config(spec, "assigned-on-create")
+def install_plan(spec, directory, *, lab_maintenance_only=False):
+    config = managed_config(spec, "assigned-on-create", lab_maintenance_only=lab_maintenance_only)
     new_host()
     trusted(PROGRAM)
     facts = discover()
-    host_checks(config, facts, True)
+    seal = host_checks(config, facts, True, network=spec["network"],
+                       lab_maintenance_only=lab_maintenance_only)
     image = config["binding"]["images"][0]
     check_image(Path(spec["image"]["source"]), image)
     if CACHE.exists():
@@ -477,6 +530,7 @@ def install_plan(spec, directory):
         "inventory_sha256": fingerprint({k: v for k, v in facts.items() if k != "pools"}),
         "spec_sha256": fingerprint(spec), "admin_endpoint_id": spec["admin_endpoint_id"],
         "network": spec["network"], "port": spec["port"],
+        "lab_maintenance_only": lab_maintenance_only, "lab_base_id_sha256": seal,
         "exclusive_daily_backup_window": spec.get("exclusive_daily_backup_window", False),
         "binary_sha256": binaries(directory), "unit_sha256": unit_hashes(PROGRAM.parent / "systemd"),
         "operator_sha256": digest(PROGRAM),
@@ -507,12 +561,17 @@ def create_namespace(config):
 
 
 def account():
+    check_account_tools()
     user = pwd.getpwnam("hearth")
     group = grp.getgrnam("hearth")
-    require(user.pw_uid > 0 and user.pw_gid == group.gr_gid > 0 and not group.gr_mem and
+    require(user.pw_name == group.gr_name == "hearth" and
+            user.pw_uid > 0 and user.pw_gid == group.gr_gid > 0 and not group.gr_mem and
             user.pw_shell == "/usr/sbin/nologin" and user.pw_dir == "/nonexistent" and
+            run("/usr/bin/id", "-u", "hearth") == str(user.pw_uid) and
             set(os.getgrouplist("hearth", user.pw_gid)) == {user.pw_gid} and
-            [p.pw_name for p in pwd.getpwall() if p.pw_gid == group.gr_gid] == ["hearth"],
+            [p.pw_name for p in pwd.getpwall()
+             if p.pw_uid == user.pw_uid or p.pw_gid == group.gr_gid] == ["hearth"] and
+            [g.gr_name for g in grp.getgrall() if g.gr_gid == group.gr_gid] == ["hearth"],
             "hearth user or socket group drift")
     return user.pw_uid, group.gr_gid
 
@@ -523,6 +582,10 @@ def host_response(release, config, command):
                 "pool_guid": config["binding"]["pool_guid"], "managed": config["binding"]}
     require(reply["status"] == "verified" and reply["environment"] == config["environment"] and
             reply["binding"] == expected, "helper binding mismatch")
+    if command == "provenance":
+        resources = reply["resources"]
+        require(resources["binding"] == expected and isinstance(resources["unsettled_jobs"], dict)
+                and isinstance(resources["owners"], dict), "invalid helper provenance")
     return reply
 
 
@@ -534,10 +597,21 @@ def wait_for(probe, message, seconds=90):
 
 
 def helper_ready(release, config, gid):
-    wait_for(SOCKET.is_socket, "helper socket missing")
-    st = SOCKET.lstat()
-    require(stat.S_ISSOCK(st.st_mode) and st.st_uid == 0 and st.st_gid == gid and
-            stat.S_IMODE(st.st_mode) == 0o660, "unexpected helper socket")
+    def ready():
+        try:
+            st = SOCKET.lstat()
+        except FileNotFoundError:
+            return False
+        parent = trusted(SOCKET.parent, directory=True)
+        require(parent.st_gid == gid and stat.S_IMODE(parent.st_mode) == 0o750 and
+                stat.S_ISSOCK(st.st_mode) and st.st_uid == 0 and st.st_gid == gid,
+                "unexpected helper runtime directory or socket")
+        # bind() creates 0700 under UMask=0077 before chmod sets 0660.
+        mode = stat.S_IMODE(st.st_mode)
+        require(mode in (0o700, 0o660), "unexpected helper socket mode")
+        return mode == 0o660
+
+    wait_for(ready, "helper socket not ready")
     host_response(release, config, "health")
 
 
@@ -602,7 +676,8 @@ def install(plan, directory, spec):
     run("systemd-analyze", "verify", *(SYSTEM / name for name in UNITS))
     run("systemctl", "daemon-reload")
     check_units()
-    config = managed_config(spec, "assigned-on-create")
+    config = managed_config(spec, "assigned-on-create", lab_maintenance_only=plan["lab_maintenance_only"])
+    require(config == plan["managed"], "reviewed managed policy changed during staging")
     image = config["binding"]["images"][0]
     if not CACHE.exists():
         mkdir(CACHE)
@@ -611,15 +686,16 @@ def install(plan, directory, spec):
     check_image(Path(image["path"]), image, cached=True)
     # Recheck after staging, including any pool space consumed by this install.
     facts = discover()
-    host_checks(config, facts, True)
+    seal = host_checks(config, facts, True, network=plan["network"],
+                       lab_maintenance_only=plan["lab_maintenance_only"])
+    require(seal == plan["lab_base_id_sha256"], "lab seal changed during staging")
     require(fingerprint({k: v for k, v in facts.items() if k != "pools"}) == plan["inventory_sha256"],
             "host inventory changed during staging")
     quiescent(spec["node"])
     create_namespace(config)
     new_file(ETC / "managed.json", config)
     server = initialize(config, plan, release, uid, gid)
-    pins = {k: plan[k] for k in ("unit_sha256", "operator_sha256", "admin_endpoint_id",
-                                 "network", "port", "exclusive_daily_backup_window")}
+    pins = {k: plan[k] for k in PLAN_PINS}
     pins.update(environment=config["environment"], server_id=server, uid=uid, gid=gid,
                 pool_guid=config["binding"]["pool_guid"], managed_sha256=fingerprint(config),
                 plan_sha256=fingerprint(plan))
@@ -630,13 +706,22 @@ def install(plan, directory, spec):
 
     def ready():
         resources = host_response(release, config, "provenance")["resources"]
-        return not resources["unsettled_jobs"] and resources["owners"].get(admin, {}).get("ready")
+        return not resources["unsettled_jobs"] and resources["owners"].get(admin, {}).get("ready") is True
 
     wait_for(ready, "administrator allocation did not settle, inspect the journals", seconds=180)
     run("systemctl", "enable", HOST, DAEMON)
     if pins["exclusive_daily_backup_window"]:
         run("systemctl", "enable", "--now", TIMER)
-    return {"installed": pins, "release": release_id, "descriptor": descriptor(pins)}
+    return {"installed": pins, "release": release_id, "descriptor": running(pins, release)}
+
+
+def controller_binding(config):
+    binding = config["binding"]
+    scope = binding["scope"]
+    return {"backend": "managed", "environment": config["environment"], "managed": binding,
+            "disk_capacity_mib": scope["capacity_mib"],
+            "min_memory_capacity_mib": scope["min_memory_capacity_mib"],
+            "guest_images": [image["image_sha256"] for image in binding["images"]]}
 
 
 def installed():
@@ -645,7 +730,9 @@ def installed():
     pins = read_json(ETC / "installed.json")
     config = read_json(ETC / "managed.json")
     binding = config["binding"]
-    require(fingerprint(read_json(ETC / "plan.json")) == pins["plan_sha256"], "install plan drift")
+    plan = read_json(ETC / "plan.json")
+    require(fingerprint(plan) == pins["plan_sha256"] and all(plan[k] == pins[k] for k in PLAN_PINS),
+            "install plan drift")
     require(fingerprint(config) == pins["managed_sha256"] and
             config["environment"] == pins["environment"] and binding["pool_guid"] == pins["pool_guid"],
             "managed configuration drift")
@@ -655,7 +742,8 @@ def installed():
     check_units()
     active = read_json(ETC / "active.json")
     release = release_path(active["release"])
-    require((LIB / "current").readlink() == release and
+    require((LIB / "current").lstat().st_uid == trusted(LIB, directory=True).st_uid and
+            (LIB / "current").readlink() == release and
             fingerprint(binaries(release)) == active["release"], "binary or release pointer drift")
     uid, gid = account()
     require((uid, gid) == (pins["uid"], pins["gid"]), "account drift")
@@ -668,15 +756,15 @@ def installed():
         for name in names:
             private(path / name, owner)
     cfg = read_json(controller / "config.json", uid)
-    require(cfg["schema"] == 1 and cfg["host_socket"] == str(SOCKET) and
-            cfg["network"] == pins["network"] and cfg["port"] == pins["port"] and
-            cfg.get("migration_network") is None and cfg["binding"]["backend"] == "managed" and
-            cfg["binding"]["environment"] == pins["environment"] and cfg["binding"]["managed"] == binding,
+    require(cfg == {"schema": 1, "host_socket": str(SOCKET), "network": pins["network"],
+                    "port": pins["port"], "binding": controller_binding(config)},
             "controller configuration drift")
     public = decode(run(release / "hearth", "identity", "show", "--path", controller / "identity.key",
                         user=(uid, gid)))
     require(public["endpoint_id"] == pins["server_id"], "server identity changed")
-    host_checks(config, discover(), False)
+    seal = host_checks(config, discover(), False, network=pins["network"],
+                       lab_maintenance_only=pins["lab_maintenance_only"])
+    require(seal == plan["lab_base_id_sha256"], "lab seal changed")
     require(root_properties(config) == binding["scope"]["root_guid"], "ZFS root GUID changed")
     for image in binding["images"]:
         check_image(Path(image["path"]), image, cached=True)
@@ -697,8 +785,11 @@ def running(pins, release):
         state = properties(unit, "ActiveState", "MainPID")
         pid = int(state["MainPID"])
         require(state["ActiveState"] == "active" and pid > 0, f"{unit} inactive")
-        proc = Path("/proc") / str(pid)
-        require(proc.stat().st_uid == uid and (proc / "exe").readlink() == release / binary,
+        proc = PROC / str(pid)
+        ids = {line.split()[0]: line.split()[1:] for line in (proc / "status").read_text().splitlines()
+               if line.startswith(("Uid:", "Gid:"))}
+        require(ids == {"Uid:": [str(uid)] * 4, "Gid:": [str(pins["gid"])] * 4} and
+                (proc / "exe").readlink() == release / binary,
                 f"unexpected running process for {unit}")
     return descriptor(pins)
 
@@ -725,10 +816,10 @@ def start_controller(pins, release):
     running(pins, release)
 
 
-def idle(release, config):
+def idle(pins, config, release):
+    helper_ready(release, config, pins["gid"])
     response = host_response(release, config, "provenance")
     jobs = response["resources"]["unsettled_jobs"]
-    require(isinstance(jobs, dict), "unknown helper job state")
     if jobs:
         raise Busy("unsettled helper jobs")
     quiescent(config["binding"]["scope"]["node"])
@@ -739,11 +830,13 @@ def offline(pins, config, release):
     result = decode(run(release / "hearthd", "inspect-offline", "--data-dir", STATE / "controller",
                         "--expected-server", pins["server_id"], "--expected-environment",
                         pins["environment"], user=(pins["uid"], pins["gid"]), timeout=300))
-    require(result["binding"]["managed"] == config["binding"], "controller binding changed")
+    require(result["server_id"] == pins["server_id"] and result["binding"] == controller_binding(config)
+            and isinstance(result["operations"], list), "controller binding or operation list changed")
     for op in result["operations"]:
         if op["status"] in ("queued", "running", "blocked"):
             raise Busy("controller operations still pending")
         require(op["status"] in ("verified", "failed", "cancelled"), "unknown controller operation")
+    return len(result["operations"])
 
 
 def pin_args(pins):
@@ -752,10 +845,15 @@ def pin_args(pins):
 
 
 def verify(release, pins, bundle, receipt):
+    trusted(bundle, directory=True)
+    private(bundle, directory=True)
+    private(bundle / "bundle.json")
     checksum = receipt["payload_sha256"]
-    require(SHA.fullmatch(checksum) and all(receipt[k] == pins[k] for k in
+    require(receipt["schema"] == 1 and SHA.fullmatch(checksum) and all(receipt[k] == pins[k] for k in
             ("environment", "server_id", "pool_guid")) and receipt["activates_workers"] is False
             and receipt["quarantined"] is False, "invalid backup receipt")
+    for key in ("controller_revision", "helper_sequence", "operation_count"):
+        number(receipt[key], 0, 2**64 - 1, key)
     checked = decode(run(release / "hearth-ops", "verify", "--bundle", bundle,
                          "--expected-bundle", checksum, *pin_args(pins), timeout=600))
     require(checked == receipt, "backup verification receipt differs")
@@ -783,20 +881,21 @@ def export(pins, config, release, candidate):
 
 def maintenance(pins, config, release, candidate=None, resume=False, new_binaries=None):
     gate = ETC / "maintenance"
+    claim = {"release": release.name, "environment": pins["environment"]}
     if resume:
-        private(gate)
+        require(read_json(gate) == claim, "maintenance gate differs from the installed release")
         for unit in (HOST, DAEMON):
             require(properties(unit, "ActiveState", "Result") ==
                     {"ActiveState": "inactive", "Result": "success"},
                     "resume requires both workers cleanly stopped")
     else:
         running(pins, release)
-        idle(release, config)
-        new_file(gate, {"release": release.name, "environment": pins["environment"]})
+        idle(pins, config, release)
+        new_file(gate, claim)
         stop(DAEMON)
         try:
-            offline(pins, config, release)
-            idle(release, config)
+            operations = offline(pins, config, release)
+            idle(pins, config, release)
         except Busy:
             # A request raced the admission stop. The helper was never stopped,
             # so reopen admission on the very same verified pair and skip this run.
@@ -810,7 +909,8 @@ def maintenance(pins, config, release, candidate=None, resume=False, new_binarie
     # On resume let the strict export reject a dirty original before any normal DB open.
     record = export(pins, config, release, candidate)
     if resume:
-        offline(pins, config, release)
+        operations = offline(pins, config, release)
+    require(record["receipt"]["operation_count"] == operations, "backup operation count differs")
     if candidate:
         if new_binaries:
             stage(*new_binaries)
@@ -846,6 +946,8 @@ def authorize_backup(args, pins):
 def operate(args):
     pins, config, release = installed()
     if args.action == "check":
+        if args.helper_ready:
+            helper_ready(release, config, pins["gid"])
         return {"checked": True, "release": release.name}
     if args.action != "resume":
         absent(ETC / "maintenance")
@@ -863,7 +965,7 @@ def operate(args):
         return maintenance(pins, config, release, resume=args.action == "resume")
 
     running(pins, release)
-    idle(release, config)
+    idle(pins, config, release)
     if args.action == "upgrade":
         hashes = binaries(args.bin_dir)
         target = fingerprint(hashes)
@@ -887,12 +989,17 @@ def operate(args):
 def arguments(argv):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = cli.add_subparsers(dest="action", required=True)
-    for name in ("discover", "check", "status", "descriptor"):
+    for name in ("discover", "status", "descriptor"):
         commands.add_parser(name, allow_abbrev=False)
+    check = commands.add_parser("check", allow_abbrev=False)
+    check.add_argument("--helper-ready", action="store_true",
+                       help="also wait for the managed helper socket and verify its binding")
     install_cmd = commands.add_parser("install", help="review a fresh installation by default",
                                       allow_abbrev=False)
     install_cmd.add_argument("--spec", type=Path, required=True)
     install_cmd.add_argument("--bin-dir", type=Path, required=True)
+    install_cmd.add_argument("--lab-maintenance-only", action="store_true",
+                             help="sealed empty pve-lab only, loopback maintenance without guest admission or KVM")
     install_cmd.add_argument("--apply", metavar="PLAN_SHA256")
     for name in ("upgrade", "rollback", "backup", "resume"):
         cmd = commands.add_parser(name, allow_abbrev=False)
@@ -922,7 +1029,7 @@ def main(argv):
     if args.action == "install":
         trusted(args.spec)
         spec = read_json(args.spec)
-        plan = install_plan(spec, args.bin_dir)
+        plan = install_plan(spec, args.bin_dir, lab_maintenance_only=args.lab_maintenance_only)
         return review(plan, args.apply) or install(plan, args.bin_dir, spec)
     require(PROGRAM == LIB / "hearth_managed.py", "use the installed operator for this command")
     if args.action in ("check", "status", "descriptor"):

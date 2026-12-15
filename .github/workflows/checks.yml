@@ -9,14 +9,11 @@ on:
     - cron: '17 7 * * *'
   workflow_dispatch:
     inputs:
-      probe_only:
-        description: Only probe nested KVM inside disposable Proxmox
-        type: boolean
-        default: false
-      managed_lab:
-        description: Run the managed backend with KVM inside the disposable PVE guest
-        type: boolean
-        default: false
+      qualification:
+        description: Probe only, run available suites, or require managed guest boot
+        type: choice
+        options: [auto, probe, require-managed]
+        default: auto
 
 permissions:
   contents: read
@@ -28,8 +25,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A manual probe on the same SHA must never satisfy a required PR check.
   rust-and-recovery:
-    if: github.event_name != 'schedule' && !inputs.probe_only
+    name: ${{ inputs.qualification == 'probe' && 'probe-rust-and-recovery' || 'rust-and-recovery' }}
+    if: github.event_name != 'schedule' && inputs.qualification != 'probe'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -45,7 +44,8 @@ jobs:
         run: nix develop ./nix#checks --command python3 scripts/test-maintenance-local.py
 
   swift-client:
-    if: github.event_name != 'schedule' && !inputs.probe_only
+    name: ${{ inputs.qualification == 'probe' && 'probe-swift-client' || 'swift-client' }}
+    if: github.event_name != 'schedule' && inputs.qualification != 'probe'
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -75,6 +75,7 @@ jobs:
           if-no-files-found: error
 
   real-proxmox:
+    name: ${{ inputs.qualification == 'probe' && 'probe-real-proxmox' || 'real-proxmox' }}
     # Always test PRs, including new commits and forks, on disposable hosted VMs.
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
@@ -84,6 +85,7 @@ jobs:
       # Fail fast if /dev/kvm is unusable instead of silently falling back to
       # software emulation, which cannot finish within these timeouts.
       PVE_LAB_ACCEL: kvm
+      BIN_DIR: target/x86_64-unknown-linux-musl/release
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -91,10 +93,9 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@9383ce2bf08796b65508822f5982f49151badc4e
       - name: Let the runner user open /dev/kvm
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
       - name: Available runner resources
         run: df -h .; free -h
       - name: Base image cache key
@@ -131,40 +132,88 @@ jobs:
             .lab/base/root.qcow2
             .lab/base/build.json
             .lab/base/packages.txt
-      - name: Test nested KVM inside Proxmox
-        run: nix develop ./nix --command python3 lab/probe_kvm.py
-      - name: Install portable Linux Rust target on the disposable runner
-        if: inputs.probe_only != true
-        run: rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-linux-musl
-      - name: Build static Linux controller and helper
-        if: inputs.probe_only != true
-        run: nix develop ./nix --command bash scripts/build-lab-binaries.sh
-      - name: Authenticated controller and bootable guests against real Proxmox
-        timeout-minutes: 50
-        if: inputs.probe_only != true
-        run: nix develop ./nix --command python3 lab/lab.py guest-test --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 1800
-      - name: Managed members, guest access, isolation and reclamation
-        if: github.event_name == 'workflow_dispatch' && !inputs.probe_only && inputs.managed_lab
-        timeout-minutes: 50
-        run: nix develop ./nix --command python3 lab/lab.py managed-test --accel kvm --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 1800
-      - name: Assemble managed host candidate
-        if: github.event_name == 'workflow_dispatch' && !inputs.probe_only
+      - name: Test nested VM and vCPU creation inside Proxmox
+        id: kvm
+        timeout-minutes: 10
+        env:
+          MODE: ${{ inputs.qualification || 'auto' }}
         run: |
-          python3 scripts/package-release.py linux
+          nix develop ./nix --command python3 lab/probe_kvm.py --timeout 420
+          supported=$(jq -r .supported .lab/nested-kvm.json)
+          echo "supported=$supported" >> "$GITHUB_OUTPUT"
+          echo "### Proxmox on $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Nested KVM supported inside Proxmox: **$supported**" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$supported" == false ]]; then
+            echo '::warning::Nested KVM unavailable. Managed guest qualification remains outstanding.'
+            echo 'Managed guest qualification remains outstanding.' >> "$GITHUB_STEP_SUMMARY"
+            [[ "$MODE" != require-managed ]] || exit 1
+          else
+            test "$supported" = true
+          fi
+      - name: Install portable Linux Rust target on the disposable runner
+        if: inputs.qualification != 'probe'
+        run: rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-linux-musl
+      - name: Build and verify both Linux archives
+        id: packages
+        if: inputs.qualification != 'probe'
+        run: |
+          nix develop ./nix --command bash scripts/build-lab-binaries.sh --with-install-bundles
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           package="hearth-$version-linux-x86_64"
-          (cd target/dist && sha256sum -c "$package.tar.gz.sha256")
-          stage=$(mktemp -d)
-          tar -xzf "target/dist/$package.tar.gz" -C "$stage"
-          release="$stage/$package"
-          (cd "$release" && sha256sum -c SHA256SUMS)
-          for tool in hearth hearth-ops hearth-inventory hearthd hearth-host; do
-            test "$("$release/bin/$tool" --version)" = "$tool $version"
+          echo "file=$package.tar.gz" >> "$GITHUB_OUTPUT"
+          for dir in target/dist target/lab-baseline; do
+            (cd "$dir" && sha256sum -c "$package.tar.gz.sha256")
+            stage=$(mktemp -d)
+            tar -xzf "$dir/$package.tar.gz" -C "$stage"
+            release="$stage/$package"
+            (cd "$release" && sha256sum -c SHA256SUMS)
+            for tool in hearth hearth-ops hearth-inventory hearthd hearth-host; do
+              test "$("$release/bin/$tool" --version)" = "$tool $version"
+            done
           done
+          # This runner can use the packaged musl client directly.
+          ln "$BIN_DIR/hearth" "$BIN_DIR/hearth-native"
+      - name: Authenticated controller and bootable guests against real Proxmox
+        timeout-minutes: 50
+        if: inputs.qualification != 'probe'
+        run: nix develop ./nix --command python3 lab/lab.py guest-test --linux-bin-dir "$BIN_DIR" --timeout 1800
+      # Use independent overlays. Collect both sets of failures even if the
+      # guest suite failed, but never continue a cancelled or broken build.
+      - name: Managed members, guest access, isolation and reclamation
+        if: "!cancelled() && steps.packages.outcome == 'success' && steps.kvm.outputs.supported == 'true'"
+        timeout-minutes: 50
+        run: nix develop ./nix --command python3 lab/lab.py managed-test --linux-bin-dir "$BIN_DIR" --timeout 1800
+      - name: Packaged install, reboot, recovery, upgrade and rollback
+        if: "!cancelled() && steps.packages.outcome == 'success'"
+        timeout-minutes: 65
+        env:
+          FILE: ${{ steps.packages.outputs.file }}
+          NESTED_KVM: ${{ steps.kvm.outputs.supported }}
+        run: |
+          options=()
+          if [[ "$NESTED_KVM" == false ]]; then
+            echo 'Exercising the installer with empty VM inventory.' >> "$GITHUB_STEP_SUMMARY"
+            options+=(--maintenance-only)
+          fi
+          nix develop ./nix --command python3 lab/lab.py install-test --timeout 1800 \
+            --archive "target/dist/$FILE" --previous-archive "target/lab-baseline/$FILE" "${options[@]}"
+      - name: Verify qualification evidence against this candidate
+        if: inputs.qualification != 'probe'
+        env:
+          FILE: ${{ steps.packages.outputs.file }}
+        run: python3 lab/check_evidence.py --archive "target/dist/$FILE" --previous-archive "target/lab-baseline/$FILE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run process drills from the verified Linux archive
+        if: github.event_name == 'workflow_dispatch' && inputs.qualification != 'probe'
+        env:
+          FILE: ${{ steps.packages.outputs.file }}
+        run: |
+          stage=$(mktemp -d)
+          tar -xzf "target/dist/$FILE" -C "$stage"
+          release="$stage/${FILE%.tar.gz}"
           python3 scripts/test-control-local.py --bin-dir "$release/bin" --quota --user-deletion
           python3 scripts/test-maintenance-local.py --bin-dir "$release/bin"
       - name: Save host candidate
-        if: github.event_name == 'workflow_dispatch' && !inputs.probe_only
+        if: github.event_name == 'workflow_dispatch' && inputs.qualification != 'probe'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: hearth-linux
@@ -180,6 +229,7 @@ jobs:
           retention-days: 7
           path: |
             .lab/nested-kvm.json
+            .lab/qualification.json
             .lab/run-*/evidence/summary.json
             .lab/run-*/evidence/guest-image-build.json
             .lab/base/build.json

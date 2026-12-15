@@ -12,7 +12,7 @@ StartLimitIntervalSec=120
 StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=exec
 User=hearth
 Group=hearth
 UMask=0077

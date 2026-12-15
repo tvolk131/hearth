@@ -12,6 +12,12 @@ state. Existing accounts, artifacts at the target paths, an occupied VMID or sto
 prefix, and a partial install are reasons to stop. The separate `pve-dev*` units
 are for disposable labs.
 
+The disposable harness can request `install --lab-maintenance-only` to test the
+packaged services on a sealed `pve-lab` without nested KVM. It requires matching
+lab identity markers, an empty guest inventory, `labpool`, loopback transport
+and an administrator-only policy that cannot fund a guest. The normal install
+requires KVM. Never use the lab flag on a managed host.
+
 ## Prepare the release and device
 
 Use the following layout under `/root/hearth-0.1.0-linux-x86_64` for these examples. The operator

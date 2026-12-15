@@ -147,8 +147,7 @@ class FakeManagedLab(unittest.TestCase):
         root = f"labpool/pve-dev-managed-{self.nonce}"
         if command == "python3 -I -":
             compile(options["input"], "nested-kvm", "exec")
-            if self.fault == "kvm":
-                return mock.Mock(returncode=1, stderr="missing VMX/SVM")
+            output = {"supported": self.fault != "kvm"}
         elif command.startswith("zpool get"):
             output = "111"
         elif options.get("input") == "prepare_guest_image.py":

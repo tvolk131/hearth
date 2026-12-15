@@ -5,9 +5,12 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hearth_managed as m
 
@@ -113,15 +116,95 @@ class ConfigTests(unittest.TestCase):
             self.assertIn("UMask=0077", service)
             self.assertNotIn("--lab-config", service)
         self.assertIn("Group=hearth", host)
+        self.assertIn("ExecStartPre=/usr/bin/python3 -I /usr/local/lib/hearth/hearth_managed.py check\n", host)
+        self.assertIn("ExecStartPost=/usr/bin/python3 -I /usr/local/lib/hearth/hearth_managed.py check --helper-ready", host)
         self.assertIn("--controller-user hearth", host)
         self.assertIn("/proc/sys/net/ipv6/conf", host)
         self.assertIn("--managed-config /etc/hearth/managed.json", host)
         self.assertIn("User=hearth", daemon)
+        self.assertIn("Requires=hearth-host.service", daemon)
+        self.assertIn("After=hearth-host.service", daemon)
         self.assertIn("ProtectSystem=strict", daemon)
+        self.assertIn("BindReadOnlyPaths=/var/lib/hearth/controller/config.json "
+                      "/var/lib/hearth/controller/identity.key /var/lib/hearth/controller/initialized", daemon)
         self.assertIn("CapabilityBoundingSet=\n", daemon)
         self.assertIn("backup --scheduled", backup)
         self.assertIn("03:30:00 UTC", timer)
         self.assertIn("Persistent=false", timer)
+
+    def test_subprocess_credentials_are_independent_of_unit_group(self):
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "[]", "")) as run:
+            m.pve("/nodes/pve-lab/status")
+            self.assertEqual(run.call_args.kwargs["user"], 0)
+            self.assertEqual(run.call_args.kwargs["group"], 0)
+            self.assertEqual(run.call_args.kwargs["extra_groups"], [])
+            m.run("hearthd", "inspect-offline", user=(995, 991))
+            self.assertEqual(run.call_args.kwargs["user"], 995)
+            self.assertEqual(run.call_args.kwargs["group"], 991)
+            self.assertEqual(run.call_args.kwargs["extra_groups"], [])
+
+    def test_systemctl_unknown_unit_only_accepted_during_fresh_probe(self):
+        output = "LoadState=not-found\nActiveState=inactive\n"
+        with patch.object(subprocess, "run") as run:
+            for code in (0, 4):
+                run.return_value = subprocess.CompletedProcess([], code, output, "")
+                self.assertEqual(m.properties(m.HOST, "LoadState", "ActiveState", allow_missing=True),
+                                 {"LoadState": "not-found", "ActiveState": "inactive"})
+            with self.assertRaises(m.Refused):
+                m.properties(m.HOST, "LoadState", "ActiveState")
+            for code, bad in ((4, ""), (4, "LoadState=not-found"), (1, output),
+                              (0, output + "ActiveState=active\n")):
+                run.return_value = subprocess.CompletedProcess([], code, bad, "")
+                with self.subTest(code=code, output=bad), self.assertRaises(m.Refused):
+                    m.properties(m.HOST, "LoadState", "ActiveState", allow_missing=True)
+
+    def test_account_matches_helper_resolver_and_is_exclusive(self):
+        user = SimpleNamespace(pw_name="hearth", pw_uid=994, pw_gid=990,
+                               pw_dir="/nonexistent", pw_shell="/usr/sbin/nologin")
+        group = SimpleNamespace(gr_name="hearth", gr_gid=990, gr_mem=[])
+        with patch.object(m, "trusted") as trusted, patch.object(m.os, "access", return_value=True), \
+                patch.object(m.pwd, "getpwnam", return_value=user), \
+                patch.object(m.grp, "getgrnam", return_value=group), \
+                patch.object(m.pwd, "getpwall", return_value=[user]) as users, \
+                patch.object(m.grp, "getgrall", return_value=[group]) as groups, \
+                patch.object(m.os, "getgrouplist", return_value=[990]), \
+                patch.object(m, "run", return_value="994") as run:
+            self.assertEqual(m.account(), (994, 990))
+            self.assertEqual([c.args[0] for c in trusted.call_args_list],
+                             [Path("/usr/sbin/nologin"), Path("/usr/bin/id")])
+            run.assert_called_once_with("/usr/bin/id", "-u", "hearth")
+            run.return_value = "0"
+            with self.assertRaises(m.Refused):
+                m.account()
+            run.return_value = "994"
+            users.return_value.append(SimpleNamespace(pw_name="other", pw_uid=994, pw_gid=991))
+            with self.assertRaises(m.Refused):
+                m.account()
+            users.return_value.pop()
+            groups.return_value.append(SimpleNamespace(gr_name="shared", gr_gid=990))
+            with self.assertRaises(m.Refused):
+                m.account()
+
+    def test_socket_readiness_waits_for_chmod_and_refuses_bad_ownership(self):
+        directory = SimpleNamespace(st_gid=990, st_mode=stat.S_IFDIR | 0o750)
+
+        def socket(mode=0o660, owner=0, group=990):
+            return SimpleNamespace(st_mode=stat.S_IFSOCK | mode, st_uid=owner, st_gid=group)
+
+        with patch.object(m, "SOCKET") as path, patch.object(m, "trusted", return_value=directory), \
+                patch.object(m, "host_response") as response, patch.object(m.time, "sleep"):
+            path.lstat.side_effect = [FileNotFoundError(), socket(0o700), socket()]
+            m.helper_ready("release", {}, 990)
+            response.assert_called_once_with("release", {}, "health")
+            for bad in (socket(0o666), socket(owner=10), socket(group=11)):
+                path.lstat.side_effect = [bad]
+                with self.assertRaises(m.Refused):
+                    m.helper_ready("release", {}, 990)
+            directory.st_mode = stat.S_IFDIR | 0o770
+            path.lstat.side_effect = [socket()]
+            with self.assertRaises(m.Refused):
+                m.helper_ready("release", {}, 990)
+            self.assertEqual(response.call_count, 1)
 
 
 class FakeHost(unittest.TestCase):
@@ -149,23 +232,27 @@ class FakeHost(unittest.TestCase):
         self.neighbors = []
         self.verify_ok = True
         self.server = "d" * 64
-        self.uid, self.gid = os.getuid(), os.getgid()
-        for name in ("ETC", "LIB", "STATE", "CACHE", "BACKUPS", "SYSTEM", "SOCKET"):
+        self.uid, self.gid = 994, 990
+        self.processes = {}
+        self.receipts = {}
+        self.lab_marker = None
+        self.mock("KVM", new=Mock(is_char_device=Mock(return_value=True)))
+        for name in ("ETC", "LIB", "STATE", "CACHE", "BACKUPS", "SYSTEM", "SOCKET",
+                     "PROC", "LAB_ID", "LAB_BASE_ID"):
             self.mock(name, new=self.root / name)
         m.SYSTEM.mkdir()
+        m.PROC.mkdir()
         self.mock("run", side_effect=self.run_command)
         self.mock("discover", side_effect=lambda: copy.deepcopy(self.facts))
         self.mock("new_host", side_effect=lambda: m.absent(m.ETC))
         self.mock("account", return_value=(self.uid, self.gid))
         self.mock("helper_ready", side_effect=lambda *a: m.host_response(a[0], a[1], "health"))
-        self.mock("running", side_effect=lambda pins, release: m.descriptor(pins))
-        self.mock("check_units")
         self.mock("trusted", side_effect=lambda p, directory=False: p.lstat())
         real_private = m.private
         self.mock("private", side_effect=lambda p, uid=0, directory=False:
-                  real_private(p, self.uid, directory))
+                  real_private(p, os.getuid(), directory))
         real_read = m.read_json
-        self.mock("read_json", side_effect=lambda p, uid=0: real_read(p, self.uid))
+        self.mock("read_json", side_effect=lambda p, uid=0: real_read(p, os.getuid()))
         ownership = patch.object(m.os, "chown")
         self.addCleanup(ownership.stop)
         ownership.start()
@@ -205,7 +292,26 @@ class FakeHost(unittest.TestCase):
             return ""
         if name == "systemctl":
             if command == "show":
-                return "ActiveState=inactive\nResult=success"
+                unit = argv[-1]
+                properties = {"FragmentPath": str(m.SYSTEM / unit), "DropInPaths": "",
+                              "NeedDaemonReload": "no", "LoadState": "loaded",
+                              "ActiveState": "active" if unit in self.processes else "inactive",
+                              "MainPID": self.processes.get(unit, 0), "Result": "success"}
+                self.assertIn("--all", argv)
+                keys = argv[-2].split("=", 1)[1].split(",")
+                return "\n".join(f"{key}={properties[key]}" for key in reversed(keys))
+            if command == "stop":
+                self.processes.pop(argv[2], None)
+            if command == "start":
+                unit = argv[2]
+                pid = len(list(m.PROC.iterdir())) + 123
+                self.processes[unit] = pid
+                proc = m.PROC / str(pid)
+                proc.mkdir()
+                uid = 0 if unit == m.HOST else self.uid
+                (proc / "status").write_text("Name:\tfixture\nUid:" + f"\t{uid}" * 4 +
+                                             "\nGid:" + f"\t{self.gid}" * 4 + "\n")
+                (proc / "exe").symlink_to((m.LIB / "current").readlink() / unit.split(".")[0])
             if command == "start" and argv[2] == m.DAEMON:
                 data = {"schema": 1, "endpoint": {"id": self.server}, "network": self.spec["network"],
                         "environment": self.spec["environment"]}
@@ -221,6 +327,9 @@ class FakeHost(unittest.TestCase):
                 self.datasets.append(argv[-1])
                 return ""
             if command == "get":
+                if "org.pve-dev:lab" in argv:
+                    self.assertEqual(argv[-1], "labpool")
+                    return self.lab_marker
                 return ("guid\t222\ntype\tfilesystem\norg.pve-dev:managed\t" +
                         self.spec["environment"] + "\nquota\t34359738368\nreservation\t34359738368"
                         "\nmountpoint\tnone")
@@ -233,7 +342,9 @@ class FakeHost(unittest.TestCase):
             data = {"environment": cfg["environment"], "status": "verified",
                     "binding": {"environment": cfg["environment"], "backend": "managed",
                                 "pool_guid": "111", "managed": cfg["binding"]},
-                    "resources": {"unsettled_jobs": self.jobs, "owners": {"operator": {"ready": True}}}}
+                    "resources": {"unsettled_jobs": self.jobs,
+                                  "owners": {self.spec["admin_user"]: {"ready": True}}}}
+            data["resources"]["binding"] = copy.deepcopy(data["binding"])
             if not self.attested:
                 data["binding"]["pool_guid"] = "999"
             return json.dumps(data)
@@ -241,7 +352,10 @@ class FakeHost(unittest.TestCase):
             self.assertEqual(command, "identity")
             return json.dumps({"endpoint_id": self.server})
         if name == "hearthd":
-            binding = {"environment": cfg["environment"], "managed": cfg["binding"], "backend": "managed"}
+            binding = {"environment": cfg["environment"], "managed": cfg["binding"], "backend": "managed",
+                       "disk_capacity_mib": self.spec["capacity_mib"],
+                       "min_memory_capacity_mib": self.spec["min_memory_capacity_mib"],
+                       "guest_images": [self.spec["image"]["image_sha256"]]}
             if command == "init":
                 self.assertEqual(argv[argv.index("--admin") + 1], self.spec["admin_endpoint_id"])
                 self.assertEqual(argv[argv.index("--backend") + 1], "managed")
@@ -249,32 +363,141 @@ class FakeHost(unittest.TestCase):
                 m.mkdir(controller)
                 for entry in m.CONTROLLER:
                     m.new_file(controller / entry, {"binding": binding, "host_socket": str(m.SOCKET),
-                                                    "schema": 1, "network": "loopback", "port": 45555})
+                                                    "schema": 1, "network": self.spec["network"],
+                                                    "port": self.spec["port"]})
                 return '{"initialized":true}'
             self.assertEqual(kwargs["user"], (self.uid, self.gid))
-            return json.dumps({"binding": binding, "operations": self.operations})
+            return json.dumps({"binding": binding, "operations": self.operations, "server_id": self.server})
         if name == "hearth-ops":
             self.assertIn("--expected-pool-guid", argv)
             self.assertIn("--expected-environment", argv)
             self.assertIn("--expected-server", argv)
             if command == "backup":
                 self.assertIn("--external-effects-quiesced", argv)
-                m.mkdir(Path(argv[argv.index("--output") + 1]))
+                bundle = Path(argv[argv.index("--output") + 1])
+                m.mkdir(bundle)
+                m.new_file(bundle / "bundle.json", self.operations)
+                self.receipts[bundle] = {"schema": 1, "payload_sha256": m.fingerprint(self.operations),
+                                         "controller_revision": len(self.operations) + 3,
+                                         "helper_sequence": len(self.operations) * 2,
+                                         "operation_count": len(self.operations), "quarantined": False,
+                                         "activates_workers": False, "server_id": self.server,
+                                         "pool_guid": "111", "environment": self.spec["environment"]}
             elif command == "verify":
-                self.assertEqual(argv[argv.index("--expected-bundle") + 1], "f" * 64)
+                bundle = Path(argv[argv.index("--bundle") + 1])
+                self.assertEqual(argv[argv.index("--expected-bundle") + 1], m.digest(bundle / "bundle.json"))
                 if not self.verify_ok:
                     raise m.Refused("fixture verification failure")
             else:
                 self.fail("unexpected ops command")
-            return json.dumps({"payload_sha256": "f" * 64, "quarantined": False,
-                               "activates_workers": False, "server_id": self.server,
-                               "pool_guid": "111", "environment": self.spec["environment"]})
+            return json.dumps(self.receipts[bundle])
         self.fail(f"unexpected command {argv}")
 
     def install(self):
         result = m.install(m.install_plan(self.spec, self.bin), self.bin, self.spec)
         self.assertEqual(result["descriptor"]["endpoint"]["id"], self.server)
         return result["release"]
+
+    def prepare_lab(self):
+        self.spec.update(node="pve-lab", pool="labpool")
+        self.facts.update(node="pve-lab", pools={"labpool": self.facts["pools"]["rpool"]},
+                          vm_ids_in_use=[])
+        self.datasets = ["labpool", "labpool/people"]
+        self.lab_marker = self.spec["environment"]
+        for path, value in ((m.LAB_ID, self.lab_marker), (m.LAB_BASE_ID, "d" * 32)):
+            path.write_text(value + "\n")
+            path.chmod(0o600)
+        m.KVM.is_char_device.return_value = False
+
+    def test_explicit_sealed_lab_only_without_kvm(self):
+        self.prepare_lab()
+        spec_path = self.root / "spec"
+        m.new_file(spec_path, self.spec)
+        cli = ["install", "--spec", str(spec_path), "--bin-dir", str(self.bin)]
+        with patch.object(m.sys, "platform", "linux"), patch.object(m.os, "geteuid", return_value=0), \
+                patch.object(m.os, "umask"):
+            with self.assertRaisesRegex(m.Refused, "KVM"):
+                m.main(cli)
+            dry = m.main(cli + ["--lab-maintenance-only"])
+            self.assertTrue(dry["plan"]["lab_maintenance_only"])
+            binding = dry["plan"]["managed"]["binding"]
+            self.assertEqual(binding["scope"]["vm_ids"], [9201, 9202])
+            self.assertEqual(binding["scope"]["limits"]["disk_mib"], 4096)
+            self.assertEqual(binding["scope"]["limits"]["budget_mib"], 4096)
+            self.assertLessEqual(binding["admin_policy"]["budget_mib"], 4096)
+            self.assertEqual(self.spec["limits"]["budget_mib"], 24576)
+            apply = cli + ["--apply", dry["plan_sha256"]]
+            m.KVM.is_char_device.return_value = True
+            with self.assertRaisesRegex(m.Refused, "review digest"):
+                m.main(apply)
+            m.KVM.is_char_device.return_value = False
+            m.LAB_BASE_ID.write_text("e" * 32 + "\n")
+            with self.assertRaisesRegex(m.Refused, "review digest"):
+                m.main(apply + ["--lab-maintenance-only"])
+            self.assertFalse(m.ETC.exists())
+            m.LAB_BASE_ID.write_text("d" * 32 + "\n")
+            result = m.main(apply + ["--lab-maintenance-only"])
+        self.assertIs(result["installed"]["lab_maintenance_only"], True)
+        self.assertEqual(result["descriptor"]["network"], "loopback")
+        self.assertTrue(m.operate(m.arguments(["check", "--helper-ready"]))["checked"])
+        m.operate(m.arguments(["backup", "--external-effects-quiesced"]))
+        self.assertFalse(any(c[0] == "qm" for c in self.calls))
+        self.facts["vm_ids_in_use"] = [101]
+        with self.assertRaisesRegex(m.Refused, "inventory"):
+            m.operate(m.arguments(["check"]))
+        self.facts["vm_ids_in_use"] = []
+        self.lab_marker = "e" * 32
+        with self.assertRaisesRegex(m.Refused, "identity"):
+            m.operate(m.arguments(["status"]))
+
+    def test_lab_maintenance_rejects_unsealed_or_unsafe_hosts_before_install(self):
+        self.prepare_lab()
+
+        def plan():
+            return m.install_plan(self.spec, self.bin, lab_maintenance_only=True)
+
+        for key, bad in (("node", "pve1"), ("pool", "rpool"), ("network", "direct"),
+                         ("admin_only_mutations", False), ("environment", "a" * 32)):
+            with self.subTest(field=key), patch.dict(self.spec, {key: bad}), self.assertRaises(m.Refused):
+                plan()
+        for key, bad in (("node", "unrelated"), ("vm_ids_in_use", [101])):
+            with patch.dict(self.facts, {key: bad}), self.assertRaises(m.Refused):
+                plan()
+        with patch.object(self, "lab_marker", "9" * 32), self.assertRaises(m.Refused):
+            plan()
+        for path in (m.LAB_ID, m.LAB_BASE_ID):
+            old = path.read_bytes()
+            path.chmod(0o644)
+            with self.assertRaises(m.Refused):
+                plan()
+            path.chmod(0o600)
+            path.write_text("invalid-seal")
+            with self.assertRaises(m.Refused):
+                plan()
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                plan()
+            path.write_bytes(old)
+            path.chmod(0o600)
+        self.assertFalse(m.ETC.exists())
+
+    def test_real_mode_still_requires_kvm_and_preserves_direct_spec(self):
+        self.prepare_lab()
+        self.spec.update(network="direct", admin_only_mutations=False)
+        with self.assertRaisesRegex(m.Refused, "KVM"):
+            m.install_plan(self.spec, self.bin)
+        m.KVM.is_char_device.return_value = True
+        self.install()
+        pins, config, release = m.installed()
+        self.assertFalse(pins["lab_maintenance_only"])
+        self.assertFalse(config["binding"]["admin_only_mutations"])
+        self.assertEqual(config["binding"]["scope"]["limits"], self.spec["limits"])
+        self.assertEqual(m.running(pins, release)["network"], "direct")
+        proc = m.PROC / str(self.processes[m.DAEMON])
+        (proc / "status").write_text("Uid:\t0\t0\t0\t0\nGid:\t990\t990\t990\t990\n")
+        with self.assertRaisesRegex(m.Refused, "unexpected running process"):
+            m.operate(m.arguments(["backup", "--external-effects-quiesced"]))
+        self.assertFalse((m.ETC / "maintenance").exists())
 
     def test_read_only_default_and_pinned_apply(self):
         cli = ["install", "--spec", str(self.root / "spec"), "--bin-dir", str(self.bin)]
@@ -355,6 +578,17 @@ class FakeHost(unittest.TestCase):
         with self.assertRaisesRegex(m.Refused, "unit or operator"):
             m.installed()
 
+    def test_unreviewed_controller_image_list_is_refused_before_stopping(self):
+        self.install()
+        cfg = m.STATE / "controller" / "config.json"
+        data = m.read_json(cfg)
+        data["binding"]["guest_images"] = ["1" * 64]
+        cfg.write_bytes(m.encoded(data))
+        self.calls.clear()
+        with self.assertRaisesRegex(m.Refused, "controller configuration drift"):
+            m.operate(m.arguments(["backup", "--external-effects-quiesced"]))
+        self.assertFalse(any(cmd[:2] == ("systemctl", "stop") for cmd in self.calls))
+
     def test_scheduled_verified_backup_and_order(self):
         self.spec.update(admin_only_mutations=False, exclusive_daily_backup_window=True)
         self.install()
@@ -389,6 +623,22 @@ class FakeHost(unittest.TestCase):
             m.operate(m.arguments(["backup", "--scheduled"]))
         self.assertFalse(any(cmd[:2] == ("systemctl", "stop") for cmd in self.calls))
 
+    def test_scheduled_backup_needs_reviewed_opt_in_even_inside_window(self):
+        self.install()
+        self.calls.clear()
+        scheduled = m.arguments(["backup", "--scheduled"])
+        with patch.object(m.datetime, "datetime", wraps=datetime.datetime) as clock:
+            clock.now.return_value = datetime.time(3, 31)
+            with self.assertRaisesRegex(m.Refused, "approved window"):
+                m.operate(scheduled)
+            path = m.ETC / "installed.json"
+            pins = m.read_json(path)
+            pins["exclusive_daily_backup_window"] = True
+            path.write_bytes(m.encoded(pins))
+            with self.assertRaisesRegex(m.Refused, "install plan drift"):
+                m.operate(scheduled)
+        self.assertFalse(any(cmd[:2] == ("systemctl", "stop") for cmd in self.calls))
+
     def test_admission_race_reopens_same_controller_without_stopping_helper(self):
         original = self.install()
         self.operations = [{"status": "queued"}]
@@ -418,6 +668,26 @@ class FakeHost(unittest.TestCase):
         m.operate(m.arguments(["resume", "--external-effects-quiesced"]))
         self.assertFalse((m.ETC / "maintenance").exists())
 
+    def test_backup_must_cover_every_offline_operation_before_switching(self):
+        initial = self.install()
+        upgrade = ["upgrade", "--bin-dir", str(self.fake_release("v2"))]
+        token = m.operate(m.arguments(upgrade))["plan_sha256"]
+        self.calls.clear()
+        real_offline = m.offline
+
+        def stale_export(*args):
+            count = real_offline(*args)
+            self.operations = []
+            return count
+
+        with patch.object(m, "offline", side_effect=stale_export), \
+                self.assertRaisesRegex(m.Refused, "operation count"):
+            m.operate(m.arguments(upgrade + ["--apply", token, "--compatible-state",
+                                            "--external-effects-quiesced"]))
+        self.assertEqual(m.installed()[2].name, initial)
+        self.assertTrue((m.ETC / "maintenance").exists())
+        self.assertFalse(any(cmd[:2] == ("systemctl", "start") for cmd in self.calls))
+
     def test_upgrade_and_rollback_use_new_backups_and_current_state(self):
         initial = self.install()
         self.calls.clear()
@@ -429,13 +699,20 @@ class FakeHost(unittest.TestCase):
         with self.assertRaises(m.Refused):
             m.operate(m.arguments(upgrade + approved))
         confirm = ["--compatible-state", "--external-effects-quiesced"]
-        m.operate(m.arguments(upgrade + approved + confirm))
+        self.operations.append({"status": "verified", "kind": "create_guest", "vm_id": 9201})
+        upgraded = m.operate(m.arguments(upgrade + approved + confirm))
+        self.assertEqual(upgraded["receipt"]["operation_count"], 2)
         self.assertEqual(m.installed()[2].name, review["plan"]["to"])
+        self.operations.append({"status": "verified", "kind": "delete", "vm_id": 9201})
         with self.assertRaises(m.Refused):
             m.operate(m.arguments(["rollback", "--release", "f" * 64]))
         rollback = ["rollback", "--release", initial]
         token = m.operate(m.arguments(rollback))["plan_sha256"]
-        m.operate(m.arguments(rollback + ["--apply", token] + confirm))
+        rolled_back = m.operate(m.arguments(rollback + ["--apply", token] + confirm))
+        self.assertEqual(rolled_back["receipt"]["operation_count"], 3)
+        self.assertNotEqual(rolled_back["receipt"]["payload_sha256"], upgraded["receipt"]["payload_sha256"])
+        self.assertEqual(rolled_back["release"], upgraded["candidate"])
+        self.assertEqual(rolled_back["candidate"], initial)
         self.assertEqual(m.installed()[2].name, initial)
         self.assertEqual(len(list(m.BACKUPS.iterdir())), 2)
         self.assertEqual([c[1] for c in self.calls if c[0] == "hearth-ops"],

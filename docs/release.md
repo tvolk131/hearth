@@ -52,24 +52,16 @@ python3 scripts/package-release.py macos
 
 The resulting ZIP contains Hearth.app, the app icon and both client tools. The default signature is ad hoc for local testing. For external distribution, set `HEARTH_SIGN_IDENTITY` to the approved Developer ID Application identity before packaging. Notarization, stapling, re-archiving, verification and generating a new receipt for the final bytes are separate distribution steps. Test the extracted app on a clean Mac with a temporary profile and no development tools on PATH. Exercise onboarding, invitation verification, guest creation, key reuse, Activity and revocation.
 
-## Proxmox qualification still required
+## Proxmox qualification
 
-Use an isolated disposable x86-64 runner with KVM and enough free space for [the lab](../lab/README.md). The managed suite requires hardware acceleration **inside the Proxmox VM**. The runner itself having KVM is insufficient. Do not supply live credentials or host devices. Run the two suites sequentially.
+Run [Checks](../.github/workflows/checks.yml) on the exact candidate revision. Select **require-managed** for release qualification. This mode fails if Proxmox cannot create a nested KVM vCPU. The workflow also builds the candidate archives on manual dispatch. No job publishes a release or updates an existing installation.
 
-```sh
-nix develop ./nix --command python3 lab/lab.py build --timeout 1800
-nix develop ./nix --command python3 lab/lab.py guest-test --accel kvm \
-  --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 1800
-nix develop ./nix --command python3 lab/lab.py managed-test --accel kvm \
-  --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 1800
-```
+PRs and nightly runs use `auto`. They always exercise a real Proxmox guest and the packaged installer. When the runner lacks nested KVM, the installer checks maintenance with empty guest inventory. A passing maintenance-only job leaves managed qualification outstanding. If hosted runners cannot provide nested KVM, run the same [lab commands](../lab/README.md#packaged-installation) on a fresh isolated x86-64 Linux machine without production credentials or host devices.
 
-1. Check both evidence summaries for the candidate revision. The managed run must report `complete`, `backend: managed` and `nested_guest_boot_verified`. Review SSH readiness, wrong-key denial, tenant isolation, exact final inventory, quota reclamation and revocation. Keep secrets, disks, unreviewed logs and seed data private.
-2. Separately use [the packaged installer](install.md) on a fresh disposable PVE system. The lab uses its own units. Verify service and socket ownership, startup after reboot, a member guest lifecycle and two simultaneous power transitions by different owners. Check that storage changes stay exclusive.
-3. Exercise manual backup, optional timer behavior, pinned verification, quarantine, and a compatible binary upgrade and rollback. Retain the original journals and independent receipts. Check revocation after restart. Confirm no guest data or server keys appear in evidence intended for sharing.
-4. Record failures and investigate any unknown effect before retrying. Keep live installations unchanged until there is a separate authorized rollout and recovery plan. An archive receipt alone cannot establish that a historical backup is current or safe to activate.
-
-The [workflow](../.github/workflows/checks.yml) runs the ordinary guest suite nightly. Manual dispatch also builds candidate archives. Select `managed_lab` explicitly to request nested qualification. A dispatch without that selection leaves the managed gate outstanding. Workflow artifacts are for evaluation. No job publishes a release or updates a host.
+1. Check the tested commit and archive digests in `proxmox-lab-evidence/qualification.json` and require `managed_guest_qualified: true`. Check the separate controller, managed and installer summaries for `complete: true` and `nested_guest_boot_verified: true`. Inspect the PVE version, locked package inventory and failed attempts.
+2. Require managed member enrollment and revocation, wrong-key denial, tenant isolation, concurrent power transitions and exclusive storage changes, verified deletion and physical quota reclamation.
+3. Require the packaged services to start on reboot, retain the correct socket ownership and reject revoked devices. Review manual backup, independent verification, quarantined recovery, upgrade and rollback. The 0.1 rehearsal switches between two builds of this revision. It does not prove compatibility with older state.
+4. Verify the optional daily backup window separately before enabling it. Retain independent receipts and keep secrets, disks, unreviewed logs and seeds private. A disposable virtual lab cannot qualify physical disk replacement, production network behavior or a live fleet upgrade. Leave existing installations unchanged pending a separate rollout and recovery plan.
 
 ## Engineering follow-up
 

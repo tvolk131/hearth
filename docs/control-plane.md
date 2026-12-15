@@ -113,7 +113,7 @@ Both macOS and Linux produce static musl binaries at that same path, avoiding Ni
 
 The real controller suite runs the network daemon unprivileged inside QEMU and the separate helper as root. It checks actual reservations for three users, ZFS quota rejection, ownership enforcement, create/start/stop/delete, post-acceptance daemon SIGKILL recovery, device revocation and exact VM/zvol inventories. Forwarded SSH and iroh ports bind only to host loopback. The CLI speaks real iroh across the virtual network. Successful evidence is copied to `evidence/real-controller-*/`, excluding private keys and disks; failed-run diagnostics remain in `.lab/run-controller-*/evidence/`. These tests are not evidence of production suitability or of bootable cloud-image provisioning.
 
-The [checks workflow](../.github/workflows/checks.yml) runs Linux and macOS integration on pull requests and pushes to main. The nightly guest suite uses KVM for the outer Proxmox VM. The separate managed suite requires another level of KVM inside Proxmox and runs only when selected on manual dispatch.
+The [checks workflow](../.github/workflows/checks.yml) runs Linux and macOS integration on pull requests and pushes to main. The PR and nightly [Proxmox lab](../lab/README.md#evidence-and-ci) boots a disposable PVE VM with KVM, runs guest and packaged maintenance checks and adds managed guest coverage when nested KVM is available. Select `require-managed` on manual dispatch for full qualification.
 
 ## Qualification
 

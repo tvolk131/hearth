@@ -31,7 +31,10 @@ Notes on what these entries refer to:
   and added bounded controller reads and indexed status lookups. Two unrelated
   power transitions can overlap. Storage and recovery stay exclusive.
 - Added a disposable managed-backend suite and [release packaging](docs/release.md)
-  for Linux x86-64 and native macOS. The candidate awaits hardware qualification.
+  for Linux x86-64 and native macOS.
+- Added a locked Proxmox base and automatic PR qualification. Hosted runs test
+  packaged installation, reboot, backup and rollback. With nested KVM they
+  also exercise managed guest boot, tenant isolation and concurrent starts.
 
 - Deleting an adopted VM can now also release its storage allocation in one
   action: `retire_storage: true` on the delete request (`hearth vm delete
