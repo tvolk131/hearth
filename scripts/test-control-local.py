@@ -14,6 +14,21 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
+def check_swift(phase, timeout, env=None):
+    # SwiftPM spawns compiler workers. Stop the isolated process group if its
+    # deadline expires so a later run cannot race an orphaned build.
+    with subprocess.Popen(["bash", str(ROOT / "scripts/check-swift.sh"), phase],
+                          env=env, start_new_session=True) as process:
+        try:
+            status = process.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+        if status:
+            raise subprocess.CalledProcessError(status, process.args)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Exercise real controller processes with a simulated host; never contacts Proxmox")
     parser.add_argument("--bin-dir", type=pathlib.Path, default=ROOT / "target/debug")
@@ -23,6 +38,10 @@ def main():
     parser.add_argument("--serve", action="store_true", help="Keep the simulated demo services alive after testing, for manual GUI use")
     arguments = parser.parse_args()
     binaries = arguments.bin_dir.resolve()
+    if arguments.swift:
+        # Build the debug app, test bundle and optimized app before starting
+        # the services. Cold compilation must not consume the live test timeout.
+        check_swift("build", timeout=600)
     environment = secrets.token_hex(16)
     checks = []
     with tempfile.TemporaryDirectory(prefix="pved-", dir="/tmp") as temporary, contextlib.ExitStack() as cleanup:
@@ -269,7 +288,7 @@ def main():
             checks.append("explicit_vm_cleanup_empty_account_deletion_restart_and_revocation")
         if arguments.swift:
             swift_environment = dict(os.environ, PVE_DEV_TEST_CLI=str(client), PVE_DEV_TEST_PROFILE=str(profiles["erin"]))
-            subprocess.run(["bash", str(ROOT / "scripts/check-swift.sh")], env=swift_environment, check=True, timeout=180)
+            check_swift("test", timeout=180, env=swift_environment)
             checks.append("swift_client_uses_real_rust_rpc_and_idempotent_mutation")
         invoke("erin", {"action": "revoke_device", "endpoint_id": identities["frank"]})
         invoke("frank", {"action": "dashboard"}, "forbidden")
