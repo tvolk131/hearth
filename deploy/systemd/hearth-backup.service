@@ -1,0 +1,12 @@
+[Unit]
+Description=Verified offline Hearth controller and helper backup
+ConditionPathExists=/etc/hearth/installed.json
+ConditionPathExists=!/etc/hearth/maintenance
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/lib/hearth/hearth_managed.py backup --scheduled
+TimeoutStartSec=45min

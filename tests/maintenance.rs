@@ -903,3 +903,6 @@ async fn schema_three_pending_and_completed_empty_user_deletion_remain_quarantin
         );
     }
 }
+
+#[path = "maintenance/recovery.rs"]
+mod recovery;

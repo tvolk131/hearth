@@ -16,10 +16,17 @@ struct FleetVm: Identifiable {
   func confirmationRequired(for kind: VmActionKind) -> String? {
     kind == .delete || (kind == .stop && existing) ? vm.name : nil
   }
-  /// Start is the only action sent straight from the menu, and only while no
-  /// same-named VM is running elsewhere: two copies would serve the same things.
-  func sendsWithoutReview(_ kind: VmActionKind) -> Bool {
-    kind == .start && runningDuplicates.isEmpty
+  /// The second review can only refer to the same VM after the exact reviewed
+  /// shutdown has completed. Start gets its own route checks and request ID.
+  func stoppedAfterShutdown(_ operationId: String, dashboard: DashboardResult) -> FleetVm? {
+    guard let shutdown = dashboard.operations.first(where: { $0.operationId == operationId }),
+      shutdown.kind == "shutdown", shutdown.vmId == vmId, shutdown.owner == vm.owner,
+      shutdown.status == .verified,
+      let current = dashboard.vms.first(where: { $0.vmId == vmId }),
+      current.state == .stopped, current.name == vm.name, current.owner == vm.owner,
+      dashboard.availableActions(for: current).contains(.start)
+    else { return nil }
+    return FleetVm(serverId: serverId, serverName: serverName, vm: current, existing: existing)
   }
   static func build(servers: [ServerProfile], dashboards: [UUID: DashboardResult]) -> [FleetVm] {
     let rows = servers.filter { !$0.isReadOnly }.flatMap { server in
@@ -108,7 +115,7 @@ extension AppModel {
       !dashboard.operations.contains(where: { $0.vmId == row.vmId && !$0.status.isTerminal })
     else {
       return
-        "This VM has a pending request or an operation that needs investigation. Review Operations and Pending Requests on its server."
+        "This VM has a pending request or an operation that needs investigation. Review Activity on its server."
     }
     guard dashboard.availableActions(for: current).contains(kind) else {
       return "This action is no longer available."
@@ -137,6 +144,13 @@ extension AppModel {
       default: true
       }
     }
+  }
+
+  func canReviewRestart(_ row: FleetVm) -> Bool {
+    guard row.vm.state == .running, availableActions(for: row).contains(.shutdown),
+      let dashboard = dashboard(forServer: row.serverId)
+    else { return false }
+    return dashboard.backend != .managed || dashboard.supports("start")
   }
 
   /// Administrator disk and transfer actions for a stopped VM on its own server.
@@ -170,6 +184,7 @@ extension AppModel {
         ? "Load this server's dashboard first."
         : "The dashboard failed to load. Refresh this server."
     }
+    if failure(forServer: id) != nil { return "Refresh this server successfully before creating a VM." }
     if let expected = server.expectedBackend, dashboard.backend != expected {
       return "The controller backend differs from this profile's expected backend."
     }
@@ -177,8 +192,8 @@ extension AppModel {
     let permissions = Permissions(identity: dashboard.identity)
     guard permissions.canCreateVm else { return "Your account on this server is not active." }
     if dashboard.backend == .managed {
-      guard permissions.isAdmin else {
-        return "Only administrators can create VMs on this managed server."
+      guard permissions.isAdmin || dashboard.memberVmActionsEnabled else {
+        return "This server has not enabled VM creation for members."
       }
       guard dashboard.supports("create_vm"), dashboard.supports("list_image_catalog") else {
         return "This server has not enabled VM creation from approved images."

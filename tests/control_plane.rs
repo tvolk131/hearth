@@ -534,6 +534,10 @@ async fn real_iroh_transport_authenticates_devices_and_pins_environment() {
             .code,
         "forbidden"
     );
+    let session = transport::ClientSession::open(&enrolled, None)
+        .await
+        .unwrap();
+    assert!(session.request(Request::Whoami {}).await.unwrap().ok);
     store
         .handle(
             &admin,
@@ -548,6 +552,8 @@ async fn real_iroh_transport_authenticates_devices_and_pins_environment() {
             .unwrap()
             .ok
     );
+    assert!(!session.request(Request::Whoami {}).await.unwrap().ok);
+    session.close().await;
     assert!(store.authorized(&frank));
     let mut wrong_server = admin_profile;
     wrong_server.server.endpoint.id = SecretKey::generate().public();

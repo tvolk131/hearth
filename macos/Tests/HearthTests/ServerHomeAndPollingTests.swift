@@ -188,6 +188,9 @@ struct ServerHomeAndPollingTests {
     try await f.quiesce()
     let after = await f.runner.count(action: "dashboard")
     #expect(after == before)
+    f.model.refreshServer(f.a.id, forceDashboard: true)
+    try await f.quiesce()
+    #expect(await f.runner.count(action: "dashboard") == before + 1)
   }
 
   @Test func pollingRefreshesOnlyServersWithPollingOn() async throws {

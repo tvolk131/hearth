@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -13,6 +14,19 @@ import lab
 
 
 class LabSafetyTests(unittest.TestCase):
+    def test_managed_and_overnight_commands_select_distinct_qualifications(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(lab, "HOME", pathlib.Path(temporary)), \
+                mock.patch.object(lab.signal, "signal"), mock.patch.dict(os.environ), \
+                mock.patch("control_suite.run") as execute:
+            for command in ("control-test", "guest-test", "managed-test"):
+                with mock.patch.object(sys, "argv", ["lab.py", command, "--linux-bin-dir", "bins",
+                                                     "--accel", "kvm", "--timeout", "1800"]):
+                    lab.main()
+                execute.assert_called_once_with(lab, 1800, pathlib.Path("bins"),
+                                                bootable=command != "control-test",
+                                                managed=command == "managed-test")
+                execute.reset_mock()
+
     def test_checksum_failure_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as temporary:
             image = pathlib.Path(temporary) / "image.qcow2"

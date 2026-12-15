@@ -1,5 +1,5 @@
-//! Offline paired journal export and quarantined restoration. This is not a
-//! reconciliation or activation API: restored state must never start workers.
+//! Offline paired journal export and quarantined restoration. Only a separately
+//! reviewed, isolated simulation can produce a runnable rehearsal pair.
 use crate::control::JobKind;
 use std::{
     fs::{self, OpenOptions},
@@ -22,6 +22,9 @@ use super::{
 };
 
 use super::persist;
+pub mod recovery;
+use recovery::StoppedPair;
+
 /// Ceiling for small maintenance inputs: configuration, keys, markers.
 const LIMIT: u64 = 64 * 1024 * 1024;
 /// Ceiling for a backup bundle, which carries all retained history. Bundles
@@ -32,8 +35,7 @@ pub const BUNDLE_LIMIT: u64 = 1024 * 1024 * 1024;
 pub const QUARANTINE: &str = "restore-review-required";
 
 /// Open a live database for export without letting redb's native recovery
-/// rewrite it. An unclean database must be examined by its own service (or the
-/// explicit schema repair path), never silently repaired by a backup.
+/// rewrite it. Native recovery is a separate operation on cold copies.
 fn open_unrepaired(path: &Path) -> Result<Database> {
     let mut builder = Database::builder();
     builder.set_repair_callback(|session| session.abort());
@@ -544,36 +546,20 @@ pub fn backup(
         external_effects_quiesced,
         "explicit external-effects quiescence assertion required"
     );
-    directory(controller)?;
-    directory(helper)?;
-    ensure_not_quarantined(controller)?;
-    ensure_not_quarantined(helper)?;
-    let controller_db = controller.join("state.redb");
-    let helper_db = helper.join("host-journal.redb");
-    regular(&controller_db)?;
-    regular(&helper_db)?;
-    let controller_lock = open_unrepaired(&controller_db).context("controller must be stopped")?;
-    let helper_lock = open_unrepaired(&helper_db).context("helper must be stopped")?;
-    ensure!(
-        read(&controller.join("initialized"))? == b"controller-v1\n",
-        "controller initialization incomplete"
-    );
-    ensure!(
-        read(&helper.join("initialized"))? == format!("{}\n", pins.environment).as_bytes(),
-        "helper initialization incomplete"
-    );
-    let payload = Payload {
-        schema: 1,
-        created_at: super::store::now(),
-        config: serde_json::from_slice(&read(&controller.join("config.json"))?)?,
-        identity: read(&controller.join("identity.key"))?,
-        catalog: read_live_catalog(&controller_lock)?,
-        journal: read_live_journal(&helper_lock)?,
-        simulated_world: simulated_world
-            .map(|path| -> Result<World> { Ok(serde_json::from_slice(&read(path)?)?) })
-            .transpose()?,
+    let source = StoppedPair {
+        controller,
+        helper,
+        simulated_world,
     };
-    validate(&payload, pins)?;
+    let locks = source.lock()?;
+    let payload = source.payload(&locks, pins)?;
+    let bundle = export(payload)?;
+    new_directory(output)?;
+    write_bundle(&output.join("bundle.json"), &bundle)?;
+    Ok(receipt(&bundle, pins, false))
+}
+
+fn export(payload: Payload) -> Result<Bundle> {
     let bundle = Bundle {
         schema: 1,
         payload_sha256: sha(&payload)?,
@@ -583,9 +569,7 @@ pub fn backup(
         sink(&bundle)?.length <= BUNDLE_LIMIT,
         "bundle exceeds maintenance size limit"
     );
-    new_directory(output)?;
-    write_bundle(&output.join("bundle.json"), &bundle)?;
-    Ok(receipt(&bundle, pins, false))
+    Ok(bundle)
 }
 
 fn load(input: &Path, pins: &Pins, expected_bundle: &str) -> Result<Bundle> {
@@ -1044,7 +1028,7 @@ pub fn prepare_compute_expansion(
 pub fn restore(input: &Path, output: &Path, pins: &Pins, expected_bundle: &str) -> Result<Receipt> {
     let bundle = load(input, pins, expected_bundle)?;
     new_directory(output)?;
-    write(&output.join(QUARANTINE), b"OFFLINE RESTORE: independent infrastructure reconciliation required; no activation tool exists.\n")?;
+    write(&output.join(QUARANTINE), b"OFFLINE RESTORE: independent infrastructure reconciliation required; never start workers here.\n")?;
     let controller = output.join("controller");
     let helper = output.join("helper");
     new_directory(&controller)?;
@@ -1055,18 +1039,30 @@ pub fn restore(input: &Path, output: &Path, pins: &Pins, expected_bundle: &str) 
             b"Restored state: activation refused pending independent reconciliation.\n",
         )?;
     }
-    write(&controller.join("identity.key"), &bundle.payload.identity)?;
+    write_state(output, &bundle.payload)?;
+    write(
+        &output.join("restore-receipt.json"),
+        &serde_json::to_vec_pretty(&receipt(&bundle, pins, true))?,
+    )?;
+    fs::File::open(output)?.sync_all()?;
+    Ok(receipt(&bundle, pins, true))
+}
+
+fn write_state(output: &Path, payload: &Payload) -> Result<()> {
+    let controller = output.join("controller");
+    let helper = output.join("helper");
+    write(&controller.join("identity.key"), &payload.identity)?;
     write(
         &controller.join("config.json"),
-        &serde_json::to_vec_pretty(&bundle.payload.config)?,
+        &serde_json::to_vec_pretty(&payload.config)?,
     )?;
     create_database(&controller.join("state.redb"), |db| {
-        persist::write_new_catalog(db, &bundle.payload.catalog)
+        persist::write_new_catalog(db, &payload.catalog)
     })?;
     create_database(&helper.join("host-journal.redb"), |db| {
-        persist::write_journal(db, &bundle.payload.journal)
+        persist::write_journal(db, &payload.journal)
     })?;
-    if let Some(world) = &bundle.payload.simulated_world {
+    if let Some(world) = &payload.simulated_world {
         write(
             &output.join("simulated-world.json"),
             &serde_json::to_vec(world)?,
@@ -1074,15 +1070,10 @@ pub fn restore(input: &Path, output: &Path, pins: &Pins, expected_bundle: &str) 
     }
     write(
         &helper.join("initialized"),
-        format!("{}\n", pins.environment).as_bytes(),
+        format!("{}\n", payload.config.binding.environment).as_bytes(),
     )?;
     write(&controller.join("initialized"), b"controller-v1\n")?;
-    write(
-        &output.join("restore-receipt.json"),
-        &serde_json::to_vec_pretty(&receipt(&bundle, pins, true))?,
-    )?;
-    fs::File::open(output)?.sync_all()?;
-    Ok(receipt(&bundle, pins, true))
+    Ok(())
 }
 
 /// Result of [`prune`]: what was (or, for a dry run, would be) removed.
@@ -1407,6 +1398,24 @@ mod managed_backup_tests {
         ] {
             assert!(output.join(path).join(QUARANTINE).exists());
         }
+        let review = recovery::RestoreReview {
+            bundle: &output,
+            restored: &output.join("prepared-state"),
+            pins: &pins,
+            expected_bundle: &result.payload_sha256,
+            current: None,
+        }
+        .review()
+        .unwrap();
+        let evidence = &review.evidence["machines"][0]["adopted"];
+        let binding = prepared.payload.catalog.binding.managed.as_ref().unwrap();
+        let vm = binding.adopted(101).unwrap();
+        assert_eq!(evidence["root_guid"], vm.root_properties["guid"]);
+        assert_eq!(evidence["dataset_guid"], vm.dataset_properties["guid"]);
+        assert_eq!(
+            evidence["cloud_init_guid"],
+            vm.cloud_init_properties["guid"]
+        );
         exercise_compute_expansion(&root, &output, &prepared, &pins);
         exercise_offline_shrink(&root, prepared, &pins);
         let mut changed: ManagedConfig = serde_json::from_slice(config_bytes).unwrap();
@@ -1838,6 +1847,26 @@ mod managed_backup_tests {
         let restored = root.join("restored");
         let restored_receipt = restore(&output, &restored, &pins, &receipt.payload_sha256).unwrap();
         assert!(restored_receipt.quarantined && !restored_receipt.activates_workers);
+        let review = recovery::RestoreReview {
+            bundle: &output,
+            restored: &restored,
+            pins: &pins,
+            expected_bundle: &receipt.payload_sha256,
+            current: Some(StoppedPair {
+                controller: &controller,
+                helper: &helper,
+                simulated_world: None,
+            }),
+        };
+        let report = review.review().unwrap();
+        assert_eq!(report.evidence["physical_activation_supported"], false);
+        assert_eq!(report.evidence["physical_resources_verified"], false);
+        let target = root.join("refused");
+        let error = review
+            .activate_simulation(&target, &report.review_sha256, &pins.server_id, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("physical backends"));
+        assert!(!target.exists());
         for side in ["controller", "helper"] {
             assert!(ensure_not_quarantined(&restored.join(side)).is_err());
         }

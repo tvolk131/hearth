@@ -32,6 +32,21 @@ identify archived entries by the archive they came from, not by number alone,
 and discard saved `list_audit` cursors. The helper's `change` works the same
 way.
 
+### Reads and writes
+
+After open and each committed write, the controller publishes a read view
+under a lock. It includes the core, every unfinished operation and up to 200
+recent completed operations per owner. Authentication, budgets, dashboards
+and the pending-work scan share this view. It excludes request mappings,
+the audit log and older completed records. The per-owner limit prevents a
+busy account from displacing every recent result for another account.
+
+Individual operation reads and history pages use the operation table directly
+with a snapshot taken under the authenticated view. The helper looks up
+status and duplicate submissions by operation ID. Dispatch and transactional
+write validation still load the corresponding histories. The read view
+never authorizes a change on its own.
+
 ### Refusing newer state
 
 serde silently ignores fields it does not know, so an older binary could
@@ -65,9 +80,11 @@ Backup bundles keep their logical, layout-independent JSON payload. `backup`
 reads both databases through the same validated path as the services.
 `restore` writes a fresh format-2 database. Bundles are now written and
 hashed as a stream, and the read cap has risen from 64 MiB to 1 GiB
-(`maintenance::BUNDLE_LIMIT`). Because the payload does not depend on the
-storage layout, bundles taken before the format change still verify and
-restore.
+(`maintenance::BUNDLE_LIMIT`). Older logical bundles must still pass current schema, job and pairing checks.
+A finished job can retain a verified legacy fingerprint. An unfinished job
+requires a current fingerprint. Do not replace a digest just to make a
+restore pass. Keep the original and independently verify both records and
+the job semantics before any one-off migration on a separate copy.
 
 ## Paging
 
@@ -83,9 +100,11 @@ restore.
 * `limit` defaults to 100 and must be between 1 and 1000. A page also stops
   before its encoded size exceeds 1 MiB, so a page always fits in a protocol
   frame.
-* `dashboard` returns every unfinished operation plus the 200 most recent
-  finished ones, newest first. `omitted_operations` counts the rest, which
-  are available through `list_operations`.
+* `dashboard` includes every visible unfinished operation and up to 200
+  recent completed ones within the history byte budget. Selection uses the
+  latest progress or creation timestamp, with the operation ID as a tie-breaker.
+  The selected records are returned in operation-ID order. `omitted_operations`
+  counts the remaining visible records available through `list_operations`.
 
 `hearth operations` still sends the unpaged request. If the server refuses
 it as too large, the CLI follows the pages itself. `--limit`/`--cursor` print

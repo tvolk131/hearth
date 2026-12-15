@@ -100,6 +100,8 @@ extension DashboardResult {
     public static let managedCapabilityByAction: [String: String] = [
         "host_inventory": "host_inventory", "manage_existing_vm": "manage_existing_vm",
         "list_image_catalog": "list_image_catalog", "create_vm": "create_guest",
+        "member_vm_actions": "member_vm_actions", "manage_devices": "manage_devices",
+        "enroll_device": "manage_devices", "revoke_device": "manage_devices",
         "start": "start_new_vm", "shutdown": "shutdown_new_vm", "stop": "stop_new_vm", "delete": "delete_new_vm",
         "create_user": "create_user", "update_user_policy": "update_user_policy", "delete_user": "delete_empty_user",
         "inspect_operation": "inspect_operation", "recover_operation": "recover_operation",
@@ -132,18 +134,36 @@ extension DashboardResult {
         return storageAllocations.first { !$0.acceptsNewVms && $0.vmIds == [id] }
     }
 
+    public var canManageDevices: Bool {
+        Permissions(identity: identity).canManageDevices && backend.isRecognized
+            && (backend != .managed || supports("manage_devices"))
+    }
+
+    public var memberVmActionsEnabled: Bool {
+        backend == .managed && identity.role == .member && identity.state == .active && supports("member_vm_actions")
+    }
+
+    /// This is also used for durable retries. The VM might have reached a new
+    /// power state since a lost reply, but ownership and capabilities must still match.
+    private func canPerformManagedAction(_ kind: VmActionKind, on vm: Vm) -> Bool {
+        guard isManagedVm(vm.vmId), supports(kind.rawValue) else { return false }
+        if Permissions(identity: identity).isAdmin { return true }
+        return memberVmActionsEnabled && vm.owner == identity.userId && kind != .stop
+    }
+
     public func availableActions(for vm: Vm) -> [VmActionKind] {
         guard backend.isRecognized, !importedVms.contains(where: { $0.vm.vmId == vm.vmId }) else { return [] }
-        if backend == .managed && !isManagedVm(vm.vmId) { return [] }
+        if backend == .managed && !vms.contains(vm) { return [] }
         return Permissions(identity: identity).availableActions(for: vm).filter {
-            backend != .managed || (identity.role.isAdmin && supports($0.rawValue))
+            backend != .managed || canPerformManagedAction($0, on: vm)
         }
     }
 
     public var canCreateManagedVm: Bool {
-        Permissions(identity: identity).canCreateVm && (backend != .managed ||
-            (Permissions(identity: identity).isAdmin && supports("create_vm") && supports("list_image_catalog")))
-            && backend.isRecognized
+        let permissions = Permissions(identity: identity)
+        guard backend.isRecognized, permissions.canCreateVm else { return false }
+        return backend != .managed || ((permissions.isAdmin || memberVmActionsEnabled)
+            && supports("create_vm") && supports("list_image_catalog"))
     }
 
     /// Shared by forms, explicit routes and pending retries, before any ledger write/send.
@@ -172,6 +192,8 @@ extension DashboardResult {
             return nil
         }
         if request == .dashboard { return nil }
+        let admin = Permissions(identity: identity).isAdmin
+        if request.requiresAdministrator && !admin { return "Administrator access is required for this action." }
         func isManagedStart(_ operationId: String) -> Bool {
             guard let operation = operations.first(where: { $0.operationId == operationId }), operation.kind == "start",
                   let vmId = operation.vmId, isManagedVm(vmId),
@@ -194,7 +216,8 @@ extension DashboardResult {
         case .vmAction(let value):
             // Do not gate a durable retry on the guest's current power state:
             // an accepted request may already have changed it before its reply was lost.
-            guard isManagedVm(value.vmId) else {
+            guard let vm = vms.first(where: { $0.vmId == value.vmId }),
+                  canPerformManagedAction(value.kind, on: vm) else {
                 return "Only a VM bound to this controller can receive this action."
             }
             if value.retireStorage {
@@ -208,7 +231,12 @@ extension DashboardResult {
                 }
             }
             capability = value.kind.rawValue
-        case .createVm: capability = "create_vm"
+        case .createVm(let value):
+            guard canCreateManagedVm, admin || value.owner == nil || value.owner == identity.userId else {
+                return "VM creation for this owner is unavailable on this managed server."
+            }
+            capability = "create_vm"
+        case .enrollDevice, .revokeDevice: capability = "manage_devices"
         case .createUser: capability = "create_user"
         case .updateUserPolicy: capability = "update_user_policy"
         case .deleteUser: capability = "delete_user"
@@ -237,7 +265,6 @@ extension DashboardResult {
         default: return "This action is unavailable on the managed controller."
         }
         guard supports(capability) else { return "This server has not enabled this action." }
-        if request.isMutation && !Permissions(identity: identity).isAdmin { return "Administrator access is required for managed changes." }
         if case .createVm(let value) = request {
             guard let guest = value.guest, let image = catalog?.images.first(where: { $0.imageSha256 == guest.imageSha256 }) else {
                 return "Load this server's approved image catalog and choose a bootable image before creating a VM."

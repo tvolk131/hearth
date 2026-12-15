@@ -51,8 +51,11 @@ final class RefreshCoordinator: ServerSessionLifecycle {
 
   // MARK: Fleet refresh
 
-  func refreshServer(_ id: UUID) {
+  func refreshServer(_ id: UUID, forceDashboard: Bool = false) {
     guard inventoryTasks[id] == nil, let origin = registry.origin(forServer: id) else { return }
+    // A manual Overview refresh should read even a recent dashboard. Use the
+    // regular refresh task so concurrent requests can share the same read.
+    if forceDashboard { refresh(id) }
     inventoryTasks[id] = Task { [weak self] in
       await self?.loadHost(on: origin)
       // A settings change may have cancelled and replaced this task; keep the new handle.
@@ -75,13 +78,14 @@ final class RefreshCoordinator: ServerSessionLifecycle {
   func refreshServers(onlyStale: Bool = false) {
     for server in registry.fleetServers {
       if onlyStale {
+        guard server.isTrusted else { continue }
         let session = sessions[server.id]
         let firstInventory =
           isAdmin(onServer: server.id) && session?.hostInventory == nil
           && session?.inventoryBackgroundPaused != true
         guard needsInitialLoad(server.id) || firstInventory else { continue }
       }
-      refreshServer(server.id)
+      refreshServer(server.id, forceDashboard: !onlyStale)
     }
   }
   /// Manual refresh of every fleet server. `onlyStale` is the background path:
@@ -127,15 +131,17 @@ final class RefreshCoordinator: ServerSessionLifecycle {
         await refresh.value
         if Task.isCancelled { throw RpcFailure.cancelled }
         if let failure = sessions[origin.serverId]?.refreshFailure { throw failure }
-      }
-      if sessions[origin.serverId]?.dashboard == nil
+      } else if sessions[origin.serverId]?.dashboard == nil
         || (sessions[origin.serverId]?.lastRefreshedAt.map { Date().timeIntervalSince($0) > 15 }
           ?? true)
       {
         _ = try await loadDashboard(on: origin)
       }
       // Hardware inventory is administrator-only; members never request it.
-      guard isAdmin(onServer: origin.serverId) else {
+      guard isAdmin(onServer: origin.serverId),
+        let dashboard = session.dashboard,
+        dashboard.backend != .managed || dashboard.supports("host_inventory")
+      else {
         sessions[origin.serverId]?.hostInventory = nil
         sessions[origin.serverId]?.inventoryFailure = nil
         sessions[origin.serverId]?.inventoryBackgroundPaused = false

@@ -121,19 +121,33 @@ struct FleetReviewTests {
     #expect(PendingFilter.entries(ledger.entries, serverFilter: b).map(\.id) == [second.id])
     #expect(PendingFilter.entries(ledger.entries, serverFilter: UUID()).isEmpty)
   }
-  @Test func startSkipsReviewOnlyWhenNoSameNamedCopyIsRunning() {
-    let a = ServerProfile(name: "HDD", profilePath: "/a")
-    let b = ServerProfile(name: "SSD", profilePath: "/b")
-    let alone = FleetVm.build(servers: [a], dashboards: [a.id: dashboard(.stopped)])[0]
-    #expect(alone.sendsWithoutReview(.start))
-    for kind in [VmActionKind.stop, .shutdown, .delete] {
-      #expect(!alone.sendsWithoutReview(kind))
+  @Test func restartRequiresTheSameVerifiedShutdownAndStoppedMachine() throws {
+    let server = ServerProfile(name: "HDD", profilePath: "/a")
+    let running = dashboard(.running)
+    let row = try #require(FleetVm.build(servers: [server], dashboards: [server.id: running]).first)
+    var d = running
+    let id = "shutdown-a"
+    d.operations = [try operation(id, kind: "shutdown", status: "verified", createdAt: 1)]
+    #expect(row.stoppedAfterShutdown(id, dashboard: d) == nil)
+    d.vms[0].state = .stopped
+    let stopped = try #require(row.stoppedAfterShutdown(id, dashboard: d))
+    #expect(stopped.serverId == server.id && stopped.vm == d.vms[0])
+    #expect(row.stoppedAfterShutdown("another", dashboard: d) == nil)
+    for status in [OperationStatus.queued, .running, .failed, .cancelled, .blocked] {
+      var changed = d
+      changed.operations[0].status = status
+      #expect(row.stoppedAfterShutdown(id, dashboard: changed) == nil)
     }
-    let shadowed = FleetVm.build(
-      servers: [a, b], dashboards: [a.id: dashboard(.stopped), b.id: dashboard(.running)])
-      .first { $0.serverId == a.id }!
-    #expect(!shadowed.sendsWithoutReview(.start))
+    var changed = d
+    changed.operations[0].kind = "stop"
+    #expect(row.stoppedAfterShutdown(id, dashboard: changed) == nil)
+    changed = d
+    changed.vms[0].owner = "other"
+    #expect(row.stoppedAfterShutdown(id, dashboard: changed) == nil)
+    d.capabilities.removeAll { $0 == "start_new_vm" }
+    #expect(row.stoppedAfterShutdown(id, dashboard: d) == nil)
   }
+
   @Test func singleIecFormatterCoversBytesAndLargeVolumes() {
     #expect(Formatting.bytes(0) == "0 B")
     #expect(Formatting.bytes(1024) == "1 KiB")

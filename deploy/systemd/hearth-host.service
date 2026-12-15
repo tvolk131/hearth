@@ -1,0 +1,43 @@
+[Unit]
+Description=Hearth managed Proxmox helper
+Requires=pve-cluster.service
+Wants=network-online.target
+After=pve-cluster.service network-online.target
+ConditionPathExists=/etc/hearth/installed.json
+ConditionPathExists=/var/lib/hearth/helper/initialized
+ConditionPathExists=/var/lib/hearth/helper/host-journal.redb
+ConditionPathExists=!/var/lib/hearth/helper/restore-review-required
+ConditionPathExists=!/etc/hearth/maintenance
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=hearth
+UMask=0077
+RuntimeDirectory=hearth-host
+RuntimeDirectoryMode=0750
+ExecStartPre=/usr/bin/python3 -I /usr/local/lib/hearth/hearth_managed.py check
+ExecStart=/usr/local/lib/hearth/current/hearth-host serve --state-dir /var/lib/hearth/helper --socket /run/hearth-host/host.sock --controller-user hearth --managed-config /etc/hearth/managed.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=180s
+TimeoutStopSec=960s
+KillMode=mixed
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+# PVE writes disable_ipv6 when it activates a guest tap.
+ReadWritePaths=/etc/pve /proc/sys/net/ipv6/conf
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

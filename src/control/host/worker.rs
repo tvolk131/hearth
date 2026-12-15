@@ -1,4 +1,4 @@
-//! The one way the helper runs an embedded Python worker.
+//! Read-only command execution and supervision of embedded Python workers.
 //!
 //! Workers start their external commands (`zfs send/recv`, `dd`, `sgdisk`, ...)
 //! in separate sessions and clean them up from a SIGTERM handler. Killing a
@@ -7,17 +7,79 @@
 //! caller dropping the future) gives the worker SIGTERM and a grace period
 //! before SIGKILL.
 
-use std::{process::Stdio, time::Duration};
+use std::{
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     time::timeout,
 };
 
 use super::SAFE_PATH;
+
+/// Read-only observations can be replayed in tests without running host tools.
+pub(super) trait ReadCommands {
+    async fn run(&mut self, program: &'static str, args: &[&str]) -> Result<String>;
+}
+
+pub(super) struct BoundedReads {
+    pub budget: Duration,
+    pub max_output: usize,
+}
+
+impl ReadCommands for BoundedReads {
+    async fn run(&mut self, program: &'static str, args: &[&str]) -> Result<String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .gid(0)
+            .env_clear()
+            .env("PATH", SAFE_PATH)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            // Host diagnostics can include private details. Return the status only.
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("could not start {program}"))?;
+        let stdout = child.stdout.take().context("command stdout missing")?;
+        self.output(program, stdout, child.wait()).await
+    }
+}
+
+impl BoundedReads {
+    /// One deadline covers both a stalled pipe and a process that closes stdout
+    /// early. Dropping the child on error or cancellation stops the command.
+    async fn output(
+        &self,
+        program: &str,
+        stdout: impl AsyncRead + Unpin,
+        wait: impl Future<Output = std::io::Result<ExitStatus>>,
+    ) -> Result<String> {
+        timeout(self.budget, async {
+            let mut bytes = Vec::new();
+            stdout
+                .take(self.max_output as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await?;
+            ensure!(
+                bytes.len() <= self.max_output,
+                "{program} output exceeds {} bytes",
+                self.max_output
+            );
+            let status = wait.await?;
+            ensure!(status.success(), "{program} failed ({status})");
+            String::from_utf8(bytes).with_context(|| format!("{program} output is not UTF-8"))
+        })
+        .await
+        .with_context(|| format!("{program} timed out; no changes were requested"))?
+    }
+}
 
 /// How long a worker gets to stop its own children after SIGTERM. Workers
 /// wait up to 10 seconds per child before escalating themselves.
@@ -269,7 +331,50 @@ fn signal_term(child: &mut Child) {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Instant;
+    use std::{
+        future::{pending, ready},
+        os::unix::process::ExitStatusExt,
+        time::Instant,
+    };
+
+    #[tokio::test]
+    async fn inventory_reads_bound_stdout_and_require_success_and_utf8() {
+        let reads = BoundedReads {
+            budget: Duration::from_secs(1),
+            max_output: 3,
+        };
+        let success = || ready(Ok(ExitStatus::from_raw(0)));
+        assert_eq!(
+            reads.output("test", &b"abc"[..], success()).await.unwrap(),
+            "abc"
+        );
+        let error = reads
+            .output("test", &b"abcd"[..], pending())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds 3 bytes"));
+        assert!(reads.output("test", &b"\xff"[..], success()).await.is_err());
+        let failed = ready(Ok(ExitStatus::from_raw(1 << 8)));
+        assert!(reads.output("test", &b"abc"[..], failed).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn inventory_read_deadline_covers_output_and_exit() {
+        let reads = BoundedReads {
+            budget: Duration::ZERO,
+            max_output: 3,
+        };
+        let (pipe, _writer) = tokio::io::duplex(1);
+        let exited = ready(Ok(ExitStatus::from_raw(0)));
+        let open_pipe = reads.output("test", pipe, exited).await.unwrap_err();
+        let no_exit = reads
+            .output("test", tokio::io::empty(), pending())
+            .await
+            .unwrap_err();
+        for error in [open_pipe, no_exit] {
+            assert!(error.to_string().contains("timed out"));
+        }
+    }
 
     fn worker<'a>(script: &'a str, input: Option<&'a Value>, budget: Duration) -> Worker<'a> {
         Worker {

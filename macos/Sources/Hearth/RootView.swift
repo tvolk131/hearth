@@ -4,34 +4,40 @@ import SwiftUI
 enum SidebarItem: Hashable {
   case overview
   case machines
-  case operations
-  case transfers
-  case pending
-  case users
-  case devices
+  case activity
+  case administration
   /// One read-only SSH host's observation page.
   case host(UUID)
 
   /// Pages that list every controller and filter by server in the page itself.
   var spansAllServers: Bool {
     switch self {
-    case .overview, .machines, .operations, .pending: true
+    case .overview, .machines, .activity: true
     default: false
     }
   }
 }
 
+enum AdminTab: String, CaseIterable {
+  case users = "Users"
+  case devices = "Devices"
+  case transfers = "Transfers"
+}
+
+enum ActivityTab {
+  case operations, pending
+}
+
 extension AppModel {
   /// Controllers a single-server page can show, for its in-page server picker.
   /// Empty for pages that span every server or belong to one read-only host.
-  func scopeServers(for page: SidebarItem) -> [ServerProfile] {
+  func scopeServers(for page: AdminTab) -> [ServerProfile] {
     let admin = fleetServers.filter { isAdmin(onServer: $0.id) }
     switch page {
     case .users: return admin
-    case .devices: return admin.filter { dashboard(forServer: $0.id)?.backend != .managed }
+    case .devices: return admin.filter { dashboard(forServer: $0.id)?.canManageDevices == true }
     case .transfers:
       return admin.filter { dashboard(forServer: $0.id)?.supports("migration") == true }
-    default: return []
     }
   }
 }
@@ -44,15 +50,26 @@ struct RootView: View {
   @State private var enrollOrigin: MutationOrigin?
   @State private var createOrigin: MutationOrigin?
 
-  private static let scopedPages: [SidebarItem] = [.users, .devices, .transfers]
+  @State private var adminTab: AdminTab = .users
+  @State private var activityTab: ActivityTab = .operations
+  @State private var activityServer: UUID?
+  @State private var machineServer: UUID?
+  private var adminTabs: [AdminTab] {
+    AdminTab.allCases.filter { !model.scopeServers(for: $0).isEmpty }
+  }
   private var scopeAvailability: [[UUID]] {
-    Self.scopedPages.map { model.scopeServers(for: $0).map(\.id) }
+    AdminTab.allCases.map { model.scopeServers(for: $0).map(\.id) }
   }
   private var readOnlyHosts: [ServerProfile] { model.settings.servers.filter(\.isReadOnly) }
 
   var body: some View {
     presentedSplitView
       .onChange(of: scopeAvailability) { _, _ in syncSelectedServer(for: selection) }
+      .onChange(of: adminTab) { _, _ in syncSelectedServer(for: selection) }
+      .onChange(of: model.fleetServers.map(\.id)) { _, ids in
+        if let machineServer, !ids.contains(machineServer) { self.machineServer = nil }
+        if let activityServer, !ids.contains(activityServer) { self.activityServer = nil }
+      }
       .onChange(of: readOnlyHosts.map(\.id)) { _, ids in
         if case .host(let id) = selection, !ids.contains(id) { selection = .overview }
       }
@@ -70,8 +87,9 @@ struct RootView: View {
     switch page {
     case .host(let id):
       if model.selectedServerId != id { model.selectServer(id) }
-    case .some(let scoped) where Self.scopedPages.contains(scoped):
-      let servers = model.scopeServers(for: scoped)
+    case .administration:
+      if !adminTabs.contains(adminTab) { adminTab = .users }
+      let servers = model.scopeServers(for: adminTab)
       if servers.isEmpty {
         selection = .overview
       } else if !servers.contains(where: { $0.id == model.selectedServerId }) {
@@ -85,7 +103,7 @@ struct RootView: View {
     splitView
       .toolbar {
         MainToolbar(
-          selection: selection ?? .overview, showCompleted: $showCompleted,
+          selection: selection ?? .overview,
           showDeleted: $showDeleted,
           createOnServer: { id in
             createOrigin = model.origin(forServer: id)
@@ -124,10 +142,12 @@ struct RootView: View {
       GeometryReader { geometry in
         VStack(spacing: 0) {
           if hasStatusMessages {
-            StatusStrip(global: model.fleetPageActive)
-              .padding(.horizontal, 20)
-              .padding(.top, 20)
-              .padding(.bottom, 16)
+            StatusStrip(global: isFleetPage) {
+              showActivity(.pending, on: isFleetPage ? nil : model.selectedServerId)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
           }
           detail
             .id(scopedViewIdentity)
@@ -142,21 +162,18 @@ struct RootView: View {
 
   private var sidebar: some View {
     List(selection: $selection) {
-      Section("Cloud") {
-        Label("Servers", systemImage: "server.rack")
-          .tag(SidebarItem.overview)
+      Section("Hearth") {
+        Label("Overview", systemImage: "square.grid.2x2").tag(SidebarItem.overview)
         Label("Virtual Machines", systemImage: "desktopcomputer")
           .badge(model.fleetVmCount)
           .tag(SidebarItem.machines)
-        Label("Operations", systemImage: "list.bullet.rectangle")
-          .badge(model.activeOperationCount)
-          .tag(SidebarItem.operations)
-        if !model.scopeServers(for: .transfers).isEmpty {
-          Label("Transfers", systemImage: "arrow.left.arrow.right").tag(SidebarItem.transfers)
+        Label("Activity", systemImage: "waveform.path.ecg")
+          .badge(model.activeOperationCount + model.unresolvedCount)
+          .tag(SidebarItem.activity)
+        if !adminTabs.isEmpty {
+          Label("Administration", systemImage: "person.2.badge.gearshape")
+            .tag(SidebarItem.administration)
         }
-        Label("Pending Requests", systemImage: "tray.full")
-          .badge(model.unresolvedCount)
-          .tag(SidebarItem.pending)
       }
       if !readOnlyHosts.isEmpty {
         Section("Read-only Hosts") {
@@ -165,17 +182,8 @@ struct RootView: View {
           }
         }
       }
-      if !model.scopeServers(for: .users).isEmpty {
-        Section("Administration") {
-          Label("Users", systemImage: "person.2")
-            .tag(SidebarItem.users)
-          if !model.scopeServers(for: .devices).isEmpty {
-            Label("Devices", systemImage: "laptopcomputer.and.iphone")
-              .tag(SidebarItem.devices)
-          }
-        }
-      }
     }
+    .listStyle(.sidebar)
     .navigationSplitViewColumnWidth(min: 200, ideal: 220)
     .safeAreaInset(edge: .bottom) {
       IdentityFooter(global: isFleetPage)
@@ -193,21 +201,56 @@ struct RootView: View {
       } else {
         ObservedHostView(machinesOnly: false)
       }
-    case .overview: ServersView()
-    case .machines: FleetVirtualMachinesView(showDeleted: $showDeleted)
-    case .operations: OperationsView(showCompleted: $showCompleted)
-    case .pending: PendingRequestsView()
-    case .transfers:
-      ServerScopedPage(servers: model.scopeServers(for: .transfers)) { MigrationTransfersView() }
-    case .users:
-      ServerScopedPage(servers: model.scopeServers(for: .users)) {
-        AdminUsersView(origin: model.requestOrigin)
+    case .overview:
+      ServersView(
+        showMachines: { id in
+          machineServer = id
+          selection = .machines
+        },
+        showActivity: showActivity,
+        createVm: { id in createOrigin = model.origin(forServer: id) })
+    case .machines:
+      FleetVirtualMachinesView(
+        showDeleted: $showDeleted, serverFilter: $machineServer,
+        createVm: { id in createOrigin = model.origin(forServer: id) })
+    case .activity:
+      VStack(spacing: 14) {
+        HStack {
+          Picker("Activity", selection: $activityTab) {
+            Text("Operations").tag(ActivityTab.operations)
+            Text("Pending Requests (\(model.ledger.entries.count))").tag(ActivityTab.pending)
+          }.labelsHidden().pickerStyle(.segmented).fixedSize()
+          Spacer()
+          ServerFilterPicker(selection: $activityServer)
+        }.padding(.horizontal, 20)
+        switch activityTab {
+        case .operations:
+          OperationsView(serverFilter: activityServer, showCompleted: $showCompleted)
+        case .pending:
+          PendingRequestsView(serverFilter: activityServer)
+        }
       }
-    case .devices:
-      ServerScopedPage(servers: model.scopeServers(for: .devices)) {
-        AdminDevicesView(origin: model.requestOrigin)
+      .navigationTitle("Activity")
+      .task(id: model.fleetServers.compactMap { model.origin(forServer: $0.id) }) {
+        model.loadFleetIfNeeded()
       }
+    case .administration:
+      ServerScopedPage(servers: model.scopeServers(for: adminTab), tabs: adminTabs, tab: $adminTab)
+      {
+        switch adminTab {
+        case .users: AdminUsersView(origin: model.requestOrigin)
+        case .devices: AdminDevicesView(origin: model.requestOrigin)
+        case .transfers: MigrationTransfersView()
+        }
+      }
+      .navigationTitle("Administration")
     }
+  }
+
+  private func showActivity(_ tab: ActivityTab, on serverId: UUID?) {
+    activityTab = tab
+    activityServer = serverId
+    selection = .activity
   }
 
   private var hasStatusMessages: Bool {
@@ -229,12 +272,22 @@ struct RootView: View {
 struct ServerScopedPage<Content: View>: View {
   @Environment(AppModel.self) private var model
   let servers: [ServerProfile]
+  let tabs: [AdminTab]
+  @Binding var tab: AdminTab
   @ViewBuilder let content: () -> Content
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      if servers.count > 1 || !servers.contains(where: { $0.id == model.selectedServerId }) {
-        HStack {
+      HStack {
+        if tabs.count > 1 {
+          Picker("Administration", selection: $tab) {
+            ForEach(tabs, id: \.self) { Text($0.rawValue).tag($0) }
+          }.labelsHidden().pickerStyle(.segmented).fixedSize()
+        } else {
+          Label(tab.rawValue, systemImage: "person.2").font(.headline)
+        }
+        Spacer()
+        if servers.count > 1 || !servers.contains(where: { $0.id == model.selectedServerId }) {
           Picker(
             "Server",
             selection: Binding(
@@ -245,26 +298,26 @@ struct ServerScopedPage<Content: View>: View {
           }
           .fixedSize()
           .accessibilityIdentifier("selected-server")
-          Spacer()
+        } else if let server = servers.first {
+          Label(server.name, systemImage: "server.rack")
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 20)
-      } else if let server = servers.first {
-        Label(server.name, systemImage: "server.rack")
-          .font(.callout.weight(.medium))
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 20)
-      }
+      }.padding(.horizontal, 20)
       if servers.isEmpty {
         ContentUnavailableView(
           "Administrator access required", systemImage: "lock",
           description: Text(
-            "None of your servers lists you as an administrator for this page. The server decides permissions."))
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+            "None of your servers lists you as an administrator for this page. The server decides permissions."
+          )
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if !servers.contains(where: { $0.id == model.selectedServerId }) {
         ContentUnavailableView(
           "Choose a server", systemImage: "server.rack",
-          description: Text("Pick the server this page should show."))
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          description: Text("Pick the server this page should show.")
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if !model.isConfigured {
         NotConfiguredView(issues: model.configurationIssues)
       } else {
@@ -283,16 +336,12 @@ struct IdentityFooter: View {
     VStack(alignment: .leading, spacing: 4) {
       Divider()
       if global {
-        Label("\(model.settings.servers.count) servers", systemImage: "server.rack")
-          .font(.caption.weight(.medium))
-      } else if let server = model.selectedServer {
-        Label(server.name, systemImage: "server.rack")
-          .font(.caption.weight(.medium)).lineLimit(1)
-      }
-      if global {
-        ForEach(model.settings.servers.filter { !$0.isReadOnly }) { server in
-          Text("\(server.name) · \(model.freshness(server.id))").font(.caption).foregroundStyle(
-            .secondary)
+        let loaded = model.fleetDashboards.count
+        if !model.fleetServers.isEmpty {
+          Label(
+            "\(loaded) of \(model.fleetServers.count) dashboards loaded", systemImage: "server.rack"
+          )
+          .font(.caption).foregroundStyle(.secondary)
         }
       } else if model.isReadOnly {
         Label("Read-only observations", systemImage: "eye")
@@ -314,6 +363,13 @@ struct IdentityFooter: View {
         .font(.caption)
         .foregroundStyle(.secondary)
       }
+      SettingsLink {
+        Label("Settings…", systemImage: "gearshape")
+          .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .padding(.vertical, 6)
+      .help("Open Settings (⌘,)")
     }
     .padding(.horizontal, 12)
     .padding(.bottom, 10)
@@ -323,20 +379,12 @@ struct IdentityFooter: View {
 struct MainToolbar: ToolbarContent {
   @Environment(AppModel.self) private var model
   let selection: SidebarItem
-  @Binding var showCompleted: Bool
   @Binding var showDeleted: Bool
   let createOnServer: (UUID) -> Void
   let enrollOnServer: (UUID) -> Void
 
   var body: some ToolbarContent {
     ToolbarItemGroup(placement: .primaryAction) {
-      if selection == .operations {
-        Toggle("Show Completed", isOn: $showCompleted)
-          .toggleStyle(.checkbox)
-          .fixedSize()
-          .padding(.leading, 12)
-          .padding(.trailing, 14)
-      }
       if selection == .machines {
         Toggle("Show Deleted", isOn: $showDeleted)
           .toggleStyle(.checkbox)
@@ -361,24 +409,35 @@ struct MainToolbar: ToolbarContent {
           }
           .help("Choose the server whose existing VM to review and enroll")
         }
-        Menu {
-          ForEach(model.fleetServers) { server in
-            let issue = model.createVmIssue(forServer: server.id)
-            Button {
-              createOnServer(server.id)
-            } label: {
-              Text(server.name)
-              if let issue { Text(issue) }
-            }
-            .disabled(issue != nil)
-            .help(issue ?? "Create a VM on \(server.name)")
-          }
-        } label: {
-          Label("New VM", systemImage: "plus")
-        }
-        .help("Choose a server for the new VM. Unavailable servers explain why.")
       }
-      RefreshButton(fleet: selection.spansAllServers, inventory: selection == .overview)
+      if selection == .machines || selection == .overview,
+        model.fleetServers.contains(where: { model.createVmIssue(forServer: $0.id) == nil })
+      {
+        if model.fleetServers.count == 1, let server = model.fleetServers.first {
+          Button("New VM", systemImage: "plus") { createOnServer(server.id) }
+            .help("Create a VM on \(server.name)")
+        } else {
+          Menu {
+            ForEach(model.fleetServers) { server in
+              let issue = model.createVmIssue(forServer: server.id)
+              Button {
+                createOnServer(server.id)
+              } label: {
+                Text(server.name)
+                if let issue { Text(issue) }
+              }
+              .disabled(issue != nil)
+              .help(issue ?? "Create a VM on \(server.name)")
+            }
+          } label: {
+            Label("New VM", systemImage: "plus")
+          }
+          .help("Choose a server for the new VM")
+        }
+      }
+      if !selection.spansAllServers || !model.fleetServers.isEmpty {
+        RefreshButton(fleet: selection.spansAllServers, inventory: selection == .overview)
+      }
     }
   }
 }

@@ -1,0 +1,44 @@
+[Unit]
+Description=Hearth managed controller
+Requires=hearth-host.service
+After=hearth-host.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/hearth/installed.json
+ConditionPathExists=/var/lib/hearth/controller/initialized
+ConditionPathExists=/var/lib/hearth/controller/state.redb
+ConditionPathExists=!/var/lib/hearth/controller/restore-review-required
+ConditionPathExists=!/etc/hearth/maintenance
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=hearth
+Group=hearth
+UMask=0077
+WorkingDirectory=/var/lib/hearth/controller
+ExecStart=/usr/local/lib/hearth/current/hearthd serve --data-dir /var/lib/hearth/controller
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=60s
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/var/lib/hearth/controller
+BindReadOnlyPaths=/var/lib/hearth/controller/config.json /var/lib/hearth/controller/identity.key /var/lib/hearth/controller/initialized
+ReadOnlyPaths=/run/hearth-host
+
+[Install]
+WantedBy=multi-user.target

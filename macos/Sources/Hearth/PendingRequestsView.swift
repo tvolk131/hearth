@@ -5,7 +5,7 @@ import SwiftUI
 /// the page. Retry always goes to the request's own server.
 struct PendingRequestsView: View {
   @Environment(AppModel.self) private var model
-  @State private var serverFilter: UUID?
+  let serverFilter: UUID?
   @State private var discardTarget: PendingMutation?
   @State private var loadingImages: Set<UUID> = []
   @State private var imageStatus: [UUID: String] = [:]
@@ -27,12 +27,6 @@ struct PendingRequestsView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      HStack {
-        ServerFilterPicker(selection: $serverFilter)
-        Spacer()
-        Text("\(entries.count) pending request\(entries.count == 1 ? "" : "s")")
-          .foregroundStyle(.secondary)
-      }.padding(.horizontal, 20)
       if entries.isEmpty {
         ContentUnavailableView(
           "No pending requests", systemImage: "tray",
@@ -46,7 +40,7 @@ struct PendingRequestsView: View {
         ScrollView {
           VStack(alignment: .leading, spacing: 16) {
             Text(
-              "Change requests stay here until the server acknowledges them. Retrying reuses the original request ID and sends to the request's own server, so it can recognise a repeat instead of allocating twice. Nothing here is resent automatically, including after relaunch."
+              "Each retry goes to the original server with the same request details and ID, when available. Hearth never retries automatically."
             )
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -66,10 +60,7 @@ struct PendingRequestsView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .navigationTitle("Pending Requests")
-    .onChange(of: model.fleetServers.map(\.id)) { _, ids in
-      if let filter = serverFilter, !ids.contains(filter) { serverFilter = nil }
-    }
+
     .confirmationDialog(
       "Discard this pending request?",
       isPresented: Binding(get: { discardTarget != nil }, set: { if !$0 { discardTarget = nil } }),
@@ -184,7 +175,7 @@ struct PendingRow: View {
           } else {
             Button("Discard…", role: .destructive, action: onDiscard)
             if entry.canRetry {
-              Button("Retry with Same Request ID") { model.retry(entry.id) }
+              Button(entry.wireRequestId == nil ? "Retry" : "Retry with Same Request ID") { model.retry(entry.id) }
                 .disabled(!model.canRetry(entry))
                 .help(
                   model.retryIssue(entry)

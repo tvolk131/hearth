@@ -14,6 +14,8 @@ struct OperationRow: View {
           Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
         } else if operation.status == .cancelled {
           Image(systemName: "xmark.circle").foregroundStyle(.secondary)
+        } else if operation.status == .failed {
+          Image(systemName: "xmark.octagon.fill").foregroundStyle(.orange)
         } else if operation.status == .blocked {
           Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
         } else {
@@ -25,7 +27,7 @@ struct OperationRow: View {
         HStack(spacing: 6) {
           Text(OperationPresentation.title(for: operation.kind)).fontWeight(.medium)
           if let vmId = operation.vmId {
-            Text("VM \(vmId)").foregroundStyle(.secondary)
+            Text("VM \(String(vmId))").foregroundStyle(.secondary)
           }
           OperationStatusBadge(status: operation.status)
           Spacer(minLength: 0)
@@ -39,7 +41,7 @@ struct OperationRow: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         }
-        Text("Step: \(SafeText.sanitize(operation.step, limit: 120))")
+        Text(SafeText.sanitize(operation.step, limit: 120).replacingOccurrences(of: "_", with: " ").capitalized)
           .font(.callout)
           .foregroundStyle(.secondary)
         if let progress = operation.progress {
@@ -61,7 +63,7 @@ struct OperationRow: View {
 /// the page. Inspect and Recover always use the operation's own server route.
 struct OperationsView: View {
   @Environment(AppModel.self) private var model
-  @State private var serverFilter: UUID?
+  let serverFilter: UUID?
   @State private var inspectionTarget: OperationInspectionTarget?
   @Binding var showCompleted: Bool
 
@@ -78,9 +80,9 @@ struct OperationsView: View {
     let rows = rows
     return VStack(alignment: .leading, spacing: 12) {
       HStack {
-        ServerFilterPicker(selection: $serverFilter)
-        Spacer()
         Text("\(rows.count) operation\(rows.count == 1 ? "" : "s")").foregroundStyle(.secondary)
+        Spacer()
+        Toggle("Show Completed", isOn: $showCompleted).toggleStyle(.checkbox)
       }.padding(.horizontal, 20)
       ServerStatusLines(servers: servers)
       if rows.isEmpty {
@@ -98,7 +100,7 @@ struct OperationsView: View {
             loading
               ? "Contacting the selected servers…"
               : (complete
-                ? (showCompleted ? "" : "Completed operations are hidden.")
+                ? (showCompleted ? "Server work will appear here once a request is accepted." : "Completed operations are hidden.")
                 : "Refresh unavailable servers to load their operations. Loading only reads state."))
         } actions: {
           if !loading && !complete {
@@ -123,11 +125,6 @@ struct OperationsView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .navigationTitle("Operations")
-    .task { model.loadFleetIfNeeded() }
-    .onChange(of: model.fleetServers.map(\.id)) { _, ids in
-      if let filter = serverFilter, !ids.contains(filter) { serverFilter = nil }
-    }
     .sheet(item: $inspectionTarget) { target in
       OperationInspectionSheet(target: target)
     }
@@ -176,7 +173,7 @@ struct ServerFilterPicker: View {
       Text("All servers").tag(UUID?.none)
       ForEach(model.fleetServers) { Text($0.name).tag(UUID?.some($0.id)) }
     }
-    .fixedSize()
+    .frame(maxWidth: 240)
     .accessibilityIdentifier("server-filter")
   }
 }
@@ -188,6 +185,16 @@ struct ServerStatusLines: View {
   let servers: [ServerProfile]
 
   var body: some View {
+    if servers.count > 2 || servers.contains(where: { model.failure(forServer: $0.id) != nil }) {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) { lines }
+      }.frame(maxHeight: 110)
+    } else {
+      lines
+    }
+  }
+
+  private var lines: some View {
     ForEach(servers) { server in
       HStack(spacing: 8) {
         if model.refreshing(server.id) { ProgressView().controlSize(.small) }

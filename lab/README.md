@@ -16,7 +16,7 @@ nix develop ./nix --command python3 lab/lab.py guest-test \
   --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 2400
 ```
 
-`lab.py` accepts `build`, `control-test` and `guest-test`. The other scripts in
+`lab.py` accepts `build`, `control-test`, `guest-test` and [`managed-test`](#managed-backend-qualification). The other scripts in
 this directory are separate qualifiers and their unit tests, documented with
 their features: [disk shrink](../docs/disk-shrink.md),
 [migration spike](../docs/migration-spike.md) and
@@ -32,7 +32,7 @@ An interrupted base build can resume after a corrected bootstrap script. An unch
 
 Before shutdown, `seal.sh` shreds every SSH host private key, root's SSH key pair and cloud-init's cached copies of the build seed, disables cloud-init, and installs a boot hook that installs each run's SSH identity from that run's own seed CD. A sealed base therefore holds no private lab SSH keys and can be cached (CI caches `root.qcow2`, `build.json`, `packages.txt` and the Debian image, never `seed.iso`, `user-data` or `.lab/identity`). Proxmox's own internal cluster keys (API ticket key, self-signed CA) stay in the image; they protect only the loopback-only guest. Bases built before sealing still hold this machine's keys: they remain usable locally but must not be shared.
 
-Each run gets a fresh root overlay, two new virtual data disks (4 GiB for `control-test`, 8 GiB for `guest-test`) and a fresh environment nonce. The data disks form a real ZFS mirror. The outer VM uses four x86 CPUs and 4 GiB RAM. It runs under KVM (`-cpu host`) when `/dev/kvm` is usable and falls back to TCG (`-cpu max`) otherwise; `--accel tcg` or `PVE_LAB_ACCEL=tcg` forces TCG, and `PVE_LAB_ACCEL=kvm` refuses the fallback (CI uses this). The chosen accelerator is recorded in `.lab/base/build.json`, each run's `emulation.json` and the controller evidence summary. Under TCG, base-image builds use single-threaded TCG because a multithreaded run once panicked during a reboot. Controller/guest runs use multithreaded TCG to reduce nested boot delays and do not claim host reboot reliability. The two-node migration spike always uses TCG. All modes fail promptly on a kernel panic instead of waiting for SSH or resetting automatically. The outer root is ext4, **not boot-from-ZFS**; this does not test production boot parity or mirror replacement.
+Each run gets a fresh root overlay, two new virtual data disks (4 GiB for `control-test`, 8 GiB for `guest-test`, 12 GiB for `managed-test`) and a fresh environment nonce. The data disks form a real ZFS mirror. The outer VM uses four x86 CPUs and 4 GiB RAM. It runs under KVM (`-cpu host`) when `/dev/kvm` is usable and, except for `managed-test`, falls back to TCG (`-cpu max`) otherwise; `--accel tcg` or `PVE_LAB_ACCEL=tcg` forces TCG, and `PVE_LAB_ACCEL=kvm` refuses the fallback (CI uses this). The chosen accelerator is recorded in `.lab/base/build.json`, each run's `emulation.json` and the controller evidence summary. Under TCG, base-image builds use single-threaded TCG because a multithreaded run once panicked during a reboot. Controller/guest runs use multithreaded TCG to reduce nested boot delays and do not claim host reboot reliability. The two-node migration spike always uses TCG. All modes fail promptly on a kernel panic instead of waiting for SSH or resetting automatically. The outer root is ext4, **not boot-from-ZFS**; this does not test production boot parity or mirror replacement.
 
 After initial host provisioning, the harness disables cloud-init on the outer host before creating guest volumes. Otherwise, a later host boot can discover a guest's NoCloud seed on a ZFS zvol and mistakenly apply guest settings to the hypervisor. Guest cloud-init generation remains enabled; only the already-provisioned host's cloud-init service is disabled.
 
@@ -40,8 +40,8 @@ After initial host provisioning, the harness disables cloud-init on the outer ho
 
 - Images, throwaway private lab keys, and state live under Git-ignored `.lab/`. Only a short-lived QMP socket uses a private temporary directory under `/tmp`.
 - One randomly selected SSH port binds **127.0.0.1 only**. There is no public management listener, physical bridge, host-disk passthrough, or agent forwarding. Outbound NAT permits package downloads; this is not a hostile-code sandbox.
-- SSH ignores user/global configuration, uses only the lab key, and pins a pre-generated host key. Mutations require the nonce and lab hostname. The lab helper accepts only VM IDs 9001–9099.
-- The default free-space floor is 10 GiB, checked during installation and between cases. CI explicitly uses 3 GiB. Sparse images are not physical reservations on the Mac. The initial image download needs another ~420 MiB after preflight.
+- SSH ignores user/global configuration, uses only the lab key, and pins a pre-generated host key. Mutations require the nonce and lab hostname. The lab backend accepts only VM IDs 9001–9099. The separate managed fixture pins VM 9201 only.
+- The default free-space floor is 10 GiB, checked at startup and during outer boot. CI explicitly uses 3 GiB. Sparse images are not physical reservations on the Mac. The initial image download needs another ~420 MiB after preflight.
 - Normal completion/errors shut QEMU down, with fallback termination of only the child process started by that invocation. Ctrl-C unwinds cleanup. SIGKILL/power loss cannot guarantee cleanup. No broad process killing or automatic disk deletion is used.
 - Runs retain disks for debugging and share a local lab lock. After QEMU exits, remove old `.lab/run-*` directories explicitly when no longer needed. Never publicly upload private keys, seed ISOs, journals, or virtual disks.
 
@@ -82,3 +82,56 @@ nix develop ./nix --command python3 lab/lab.py guest-test \
 The nested guest uses an explicitly labeled lab-only derivative of the checksum-pinned Debian parent. `prepare_guest_image.py` edits an unmounted private copy to extend systemd start/device deadlines to 600 seconds and set cloud-init's supported default-user mapping to `dev`, verifies the parent stayed unchanged, and publishes a separate SHA-256 pin. The helper omits Proxmox's deprecated `ciuser` override. No services or warning reports are disabled, and degraded cloud-init/systemd still fails. `guest-image-build.json` records the recipe, both image identities and both drop-in hashes; filesystem metadata means independently prepared images need not be byte-identical.
 
 See `../docs/bootable-guests.md` for the CLI, image trust policy, recovery rules and exact readiness assertions. A partial or timed-out run does not count as a boot success. The nightly real-Proxmox workflow job runs this extension.
+
+## Managed backend qualification
+
+Use Python 3.11 or newer for the offline harness tests. They fake the host,
+guest SSH and controller RPCs and need no root access, network or emulator.
+
+```sh
+python3 -m unittest discover -s lab -p 'test_managed_suite.py' -v
+```
+
+The **real run requires nested KVM** on an idle, disposable x86-64 Linux
+runner. The managed helper sets `kvm=1`. The runner must expose virtualization
+extensions to the outer Proxmox VM, where the harness checks VMX or SVM and
+the KVM API before creating the mirror. A hosted runner that can boot the
+ordinary `guest-test` may still lack this extra level of virtualization.
+The managed run fails if either layer lacks KVM.
+
+Run one qualification at a time. Allow four CPUs, 4 GiB of RAM for the outer
+VM, and additional memory and disk space for the runner and build. The two
+12 GiB sparse data disks, root overlay and retained runs can grow beyond
+the free-space floor. Check free space before starting and keep the shared
+lab lock in place. The timeout applies separately to boot and operations.
+Use a separate job deadline with time for shutdown. The first run can also
+build and seal a missing base.
+
+After preparing the Linux Rust target as described in the
+[control plane guide](../docs/control-plane.md), run from the repository root.
+
+```sh
+nix develop ./nix --command bash scripts/build-lab-binaries.sh
+nix develop ./nix --command python3 lab/lab.py managed-test --accel kvm \
+  --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 1800
+```
+
+The fixture builds a private root-owned configuration for `hearth-host` and
+`hearthd` with `admin_only_mutations=false`. It pins the machine, pool and
+an 8 GiB reservation at `labpool/pve-dev-managed-<nonce>`. Only the three
+fixture accounts and VM 9201 on isolated `vmbr77` are allowed. The existing
+pinned Debian derivative provides the `dev` account. Its 3 GiB virtual image
+fits the 4 GiB root volume, which meets the managed catalog minimum.
+
+The administrator enrolls two members. One creates and boots the guest,
+checks SSH and cloud-init, shuts down, starts, stops and deletes it. The
+suite verifies wrong-key refusal, isolation from the other member, live
+device revocation, exact helper provenance, resource accounting and a real
+ZFS quota and reservation reduction after deletion. An earlier attempt to
+make that reduction with the guest still allocated must fail.
+
+Look for `complete: true`, `backend: managed` and
+`nested_guest_boot_verified: true` in `.lab/run-managed-*/evidence/summary.json`.
+Successful runs copy evidence to `evidence/real-managed-*/`. Share only
+reviewed evidence files. Keep disks, credentials, seeds and journals private.
+The existing overnight `guest-test` continues to exercise the lab backend.

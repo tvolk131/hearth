@@ -213,11 +213,16 @@ def verify_quota_refusal(result, quota, pool_available, volume_names):
         raise RuntimeError("Failed quota probe left an unexpected volume")
 
 
-def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepare_only=False):
+def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepare_only=False, managed=False):
     if shrink and not bootable:
         raise ValueError("Shrink qualification requires a bootable guest")
     if shrink_prepare_only and not shrink:
         raise ValueError("Preparation-only qualification requires shrink mode")
+    if managed and (not bootable or shrink):
+        raise ValueError("Managed qualification requires a bootable guest without disk shrink")
+    emulation = {**lab.choose_emulation("multi"), "outer_vcpus": 4}
+    if managed and emulation["accelerator"] != "kvm":
+        raise RuntimeError("managed-test requires KVM with nested virtualization enabled")
     lab.build(timeout)
     lab.space()
     started = time.monotonic()
@@ -231,7 +236,8 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
         lab.run(["cargo", "build", "--locked", "--bins"], cwd=root)
         prepared_client = root / "target/debug/hearth"
     nonce = secrets.token_hex(16)
-    directory = lab.HOME / ("run-controller-" + time.strftime("%Y%m%dT%H%M%S") + "-" + nonce[:6])
+    suite = "managed" if managed else "controller"
+    directory = lab.HOME / (f"run-{suite}-" + time.strftime("%Y%m%dT%H%M%S") + "-" + nonce[:6])
     directory.mkdir(mode=0o700)
     binaries = directory / "bin"
     binaries.mkdir(mode=0o700)
@@ -245,20 +251,27 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
     clients.mkdir(mode=0o700)
     base = lab.HOME / "base"
     base_info = json.loads((base / "build.json").read_text())
+    if not re.fullmatch(r"[0-9a-f]{32}", base_info["nonce"]):
+        raise RuntimeError("Invalid disposable base nonce")
+    if managed and base_info.get("seal_sha256") != lab.seal_digest():
+        raise RuntimeError("managed-test requires a sealed disposable base")
     lab.run(["qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", str(base / "root.qcow2"), str(directory / "root.qcow2")])
     # Fresh seed from this machine's identity: a cached base carries no SSH keys.
     lab.seed(directory, base_info["nonce"])
+    size = "20G" if shrink else "12G" if managed else "8G" if bootable else "4G"
     for letter in ("a", "b"):
-        lab.run(["qemu-img", "create", "-f", "qcow2", str(directory / f"data-{letter}.qcow2"), "20G" if shrink else ("8G" if bootable else "4G")])
+        lab.run(["qemu-img", "create", "-f", "qcow2", str(directory / f"data-{letter}.qcow2"), size])
     identities = {}
     profiles = {}
     for name in ("erin", "frank", "heidi", "unknown"):
         output = lab.run([str(client), "identity", "new", "--path", str(clients / f"{name}.key")], capture_output=True, text=True)
         identities[name] = json.loads(output.stdout)["endpoint_id"]
-    summary = {"schema": 1, "backend": "real-proxmox-iroh-controller", "environment": nonce,
+        if not re.fullmatch(r"[0-9a-f]{64}", identities[name]) or len(set(identities.values())) != len(identities):
+            raise RuntimeError("Expected fresh distinct iroh endpoint identities")
+    summary = {"schema": 1, "backend": "managed" if managed else "real-proxmox-iroh-controller", "environment": nonce,
                "production_contacted": False, "disk_shrink_qualification": shrink, "nested_guest_boot_verified": False, "complete": False, "checks": []}
     if shrink_prepare_only:summary["qualification_scope"]="preparation_only_without_guest_boot_or_recovery_deletion"
-    summary["emulation"] = {**lab.choose_emulation("multi"), "outer_vcpus": 4}
+    summary["emulation"] = emulation
     summary["artifacts_sha256"] = {}
     for binary in binaries.iterdir():
         with binary.open("rb") as source:
@@ -277,14 +290,16 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
         return output
 
     def invoke(name, request, expected=None):
-        output = subprocess.run([str(client), "--profile", str(profiles[name]), "rpc"], input=json.dumps(request), capture_output=True, text=True, timeout=45,
+        arguments = [str(client), "--profile", str(profiles[name]), "--expected-environment", nonce,
+                     "--expected-server-id", descriptor["endpoint"]["id"], "--expected-device-id", identities[name], "rpc"]
+        output = subprocess.run(arguments, input=json.dumps(request), capture_output=True, text=True, timeout=45,
                                 env=dict(os.environ, RUST_LOG="iroh=debug,noq=info"))
         if not output.stdout:
             (evidence / f"client-failure-{name}.log").write_text(output.stderr)
             raise RuntimeError(f"iroh client failed: {output.stderr.strip().splitlines()[-1] if output.stderr.strip() else 'no output'}")
         response = json.loads(output.stdout)
         if expected:
-            if response.get("ok") or response.get("error", {}).get("code") != expected:
+            if response.get("ok") is not False or response.get("error", {}).get("code") != expected:
                 raise RuntimeError(f"Expected {expected}, received {response}")
             return response
         if not response.get("ok"):
@@ -300,14 +315,17 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
             if state != previous:
                 print(f"Controller {name} {result['operation_id'][:10]}: {state}", flush=True)
                 previous = state
-            if current["status"] == "blocked":
-                raise RuntimeError(f"Controller operation blocked: {current}")
             if current["status"] == wanted:
                 return current
+            if current["status"] in ("blocked", "failed", "cancelled"):
+                raise RuntimeError(f"Controller operation {current['status']}: {current}")
             time.sleep(3)
         raise TimeoutError(f"Controller operation did not reach {wanted}: {result}")
 
     def check(name):
+        if managed:
+            lab.space()
+            lab.check_boot_health(directory, process)
         summary["checks"].append(name)
         lab.atomic_json(evidence / "summary.json", summary)
         print(f"Controller check passed: {name}", flush=True)
@@ -317,14 +335,23 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
                              "disk_mib": 32, "memory_mib": 128, "min_memory_mib": 128, "cores": 1, "owner": None})
 
     with lab.boot(directory, nonce, data_disks=True, control_port=True, emulation=summary["emulation"]) as process:
+        identified = False
         try:
             summary["proxmox"] = lab.ready(directory, process, timeout)
+            remote(f'test "$(hostname)" = pve-lab && test "$(cat /etc/pve-dev-lab-id)" = {base_info["nonce"]} '
+                   f'&& printf "%s\\n" {nonce} >/etc/pve-dev-lab-id', text=True, timeout=45)
+            identified = True
+            if managed:
+                import managed_suite
+                managed_suite.require_nested_kvm(remote)
+                check("disposable_proxmox_nested_kvm_available")
             lab.disable_host_cloud_init(directory)
-            remote(f'test "$(cat /etc/pve-dev-lab-id)" = {base_info["nonce"]} && printf "%s\\n" {nonce} >/etc/pve-dev-lab-id', text=True, timeout=45)
             setup = remote(f"python3 - {nonce}", input=(root / "lab/setup.py").read_text(), text=True, timeout=180)
             (evidence / "setup.log").write_text(setup.stdout + setup.stderr)
             pool_guid = remote("zpool get -Hp -o value guid labpool", text=True, timeout=45).stdout.strip()
-            configuration = json.dumps({"environment": nonce, "pool_guid": pool_guid})
+            if not re.fullmatch(r"[1-9][0-9]{0,19}", pool_guid) or int(pool_guid) >= 2**64:
+                raise RuntimeError("Invalid disposable pool GUID")
+            configuration = {"environment": nonce, "pool_guid": pool_guid}
             if bootable:
                 import guest_suite
                 image = lab.download()
@@ -355,13 +382,20 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
                     raise RuntimeError("prepared image did not use a content-addressed path")
                 remote("ip link add vmbr77 type bridge && ip address add 10.77.0.1/24 dev vmbr77 && ip link set vmbr77 up", text=True, timeout=45)
                 remote("printf '536870912\\n' >/sys/module/zfs/parameters/zfs_arc_max", text=True, timeout=45)
-                configuration = json.dumps({"environment": nonce, "pool_guid": pool_guid,
-                                            "images": [{"path": image_path, "sha256": image_sha256}]})
-            remote("cat >/etc/pve-dev-controller-lab.json && chmod 600 /etc/pve-dev-controller-lab.json", input=configuration, text=True, timeout=45)
+                configuration["images"] = [{"path": image_path, "sha256": image_sha256}]
+            if managed:
+                configuration = managed_suite.prepare_namespace(remote, nonce, pool_guid, image_sha256)
+                config_path = managed_suite.CONFIG_PATH
+                helper_options = f"--managed-config {config_path}"
+            else:
+                config_path = "/etc/pve-dev-controller-lab.json"
+                helper_options = f"--lab-config {config_path}"
+            remote(f"umask 077; set -C; cat >{config_path}", input=json.dumps(configuration), text=True, timeout=45)
             for name, destination in (("hearthd", "/usr/local/bin/hearthd"), ("hearth-host", "/usr/local/sbin/hearth-host")):
                 remote(f"cat >{destination} && chmod 755 {destination}", input=(binaries / name).read_bytes(), timeout=180)
             remote("set -e; useradd --system --home-dir /var/lib/pve-dev --shell /usr/sbin/nologin pve-dev; install -d -m 0750 -o root -g pve-dev /run/pve-dev-host; install -d -m 0700 -o pve-dev -g pve-dev /var/lib/pve-dev", text=True, timeout=45)
-            helper_unit = """[Unit]
+            peer_option = " --controller-user pve-dev" if managed else ""
+            helper_unit = f"""[Unit]
 Description=Disposable pve-dev privileged host helper
 After=pve-cluster.service
 [Service]
@@ -369,7 +403,7 @@ Type=simple
 User=root
 Group=pve-dev
 UMask=0077
-ExecStart=/usr/local/sbin/hearth-host serve --state-dir /var/lib/pve-dev-host --socket /run/pve-dev-host/control.sock --lab-config /etc/pve-dev-controller-lab.json
+ExecStart=/usr/local/sbin/hearth-host serve --state-dir /var/lib/pve-dev-host --socket /run/pve-dev-host/control.sock {helper_options}{peer_option}
 Restart=on-failure
 RestartSec=2
 KillMode=control-group
@@ -403,9 +437,19 @@ WantedBy=multi-user.target
             remote("cat >/etc/systemd/system/pve-dev-host.service", input=helper_unit, text=True, timeout=45)
             remote("cat >/etc/systemd/system/pve-dev-controller.service", input=daemon_unit, text=True, timeout=45)
             remote("systemctl daemon-reload && systemctl start pve-dev-host.service", text=True, timeout=45)
-            image_option = f" --guest-image-sha256 {image_sha256}" if bootable else ""
-            capacity_options = "--disk-capacity-mib 16384 --min-memory-capacity-mib 1536" if shrink else " ".join(controller_capacity_arguments(bootable))
-            remote(f"runuser -u pve-dev -- /usr/local/bin/hearthd init --data-dir /var/lib/pve-dev/controller --admin {identities['erin']} --environment {nonce} --host-socket /run/pve-dev-host/control.sock --backend lab --network direct --port 7777 {capacity_options}{image_option}", text=True, timeout=90)
+            init = (f"/usr/local/bin/hearthd init --data-dir /var/lib/pve-dev/controller --admin {identities['erin']} "
+                    f"--environment {nonce} --host-socket /run/pve-dev-host/control.sock --network direct --port 7777")
+            if managed:
+                # init reads the private root pin and attests the live helper.
+                # Only the new controller directory goes to the service user.
+                remote("timeout 120 sh -c 'until test -S /run/pve-dev-host/control.sock; do sleep 1; done'",
+                       text=True, timeout=135)
+                remote(f"{init} --backend managed {helper_options} && chown -R pve-dev:pve-dev /var/lib/pve-dev/controller",
+                       text=True, timeout=120)
+            else:
+                image_option = f" --guest-image-sha256 {image_sha256}" if bootable else ""
+                capacity_options = "--disk-capacity-mib 16384 --min-memory-capacity-mib 1536" if shrink else " ".join(controller_capacity_arguments(bootable))
+                remote(f"runuser -u pve-dev -- {init} --backend lab {capacity_options}{image_option}", text=True, timeout=90)
             # iroh holepunches to the client's advertised local addresses. Behind
             # slirp those are reachable from the guest, unlike a real deployment
             # where they are private to the client's network; the controller then
@@ -425,8 +469,13 @@ WantedBy=multi-user.target
                 time.sleep(3)
             if descriptor is None:
                 raise RuntimeError("iroh controller did not start; inspect systemd diagnostics")
+            if (descriptor["environment"] != nonce or descriptor["network"] != "direct"
+                    or not re.fullmatch(r"[0-9a-f]{64}", descriptor["endpoint"]["id"])):
+                raise RuntimeError("unexpected disposable controller environment or transport")
             (directory / "server.json").write_text(json.dumps(descriptor))
             udp_port = json.loads((directory / "endpoint.json").read_text())["control_udp_port"]
+            if type(udp_port) is not int or not 1024 <= udp_port <= 65535:
+                raise RuntimeError("invalid disposable controller loopback port")
             for name in identities:
                 profiles[name] = clients / f"{name}.json"
                 lab.run([str(client), "profile", "--identity", str(clients / f"{name}.key"), "--server", str(directory / "server.json"),
@@ -436,10 +485,13 @@ WantedBy=multi-user.target
                 operation("erin", item)
             invoke("unknown", {"action": "dashboard"}, "forbidden")
             check("authenticated_iroh_and_unknown_device_refusal")
-            if bootable:
+            if managed:
+                managed_suite.run(lab, directory, evidence, invoke, operation, remote,
+                                  timeout, configuration, identities, summary, check)
+            elif bootable:
                 guest_suite.run(lab, directory, evidence, invoke, operation, remote,
                                 timeout, image_sha256, summary, check, shrink=shrink,prepare_only=shrink_prepare_only)
-            if not shrink:
+            if not shrink and not managed:
                 for name in ("frank", "heidi"):
                     created = invoke("erin", {"action": "create_user", "request_id": f"new-{name}", "user_id": name, "budget_mib": 128,
                                                "min_memory_budget_mib": 256, "max_memory_budget_mib": 1024, "max_cores": 8, "max_vms": 4})
@@ -523,7 +575,7 @@ WantedBy=multi-user.target
                 if invoke("heidi", {"action": "whoami"})["user_id"] != "heidi":
                     raise RuntimeError("Revocation affected the wrong account")
                 check("real_zfs_quota_and_live_device_revocation")
-            if not shrink_prepare_only:
+            if not shrink_prepare_only and not managed:
                 dashboard = invoke("erin", {"action": "dashboard"})
                 lab.atomic_json(evidence / "dashboard.json", dashboard)
                 machines = [vm for vm in dashboard["vms"] if vm["state"] != "deleted"]
@@ -540,7 +592,6 @@ WantedBy=multi-user.target
                 if shrink:
                     import disk_shrink_suite
                     disk_shrink_suite.interruption(lab, directory, evidence, invoke, operation, remote, check, timeout, image_sha256, summary)
-            summary["complete"] = True
         except BaseException as error:
             summary["error"] = (str(error) or type(error).__name__)[:4000]
             print(f"Controller lab failed: {error}", flush=True)
@@ -555,9 +606,29 @@ WantedBy=multi-user.target
                     time.sleep(8)
                 diagnostics = lab.ssh(directory, "uptime; cat /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory; top -b -n 1 | head -25; pveversion --verbose; zpool status; zfs list -Hp -t all -o name,used,available; ss -uanp; journalctl --no-pager -o short-precise -n 5000 -u pve-dev-controller -u pve-dev-host", capture_output=True, text=True, timeout=180)
                 (evidence / "diagnostics.log").write_text(diagnostics.stdout + diagnostics.stderr)
-                lab.ssh(directory, "systemctl stop pve-dev-controller.service pve-dev-host.service; for vmid in $(qm list | awk 'NR>1 {print $1}'); do if test \"$vmid\" -ge 9001 && test \"$vmid\" -le 9099; then qm stop \"$vmid\"; fi; done", capture_output=True, text=True, timeout=180)
-            except (OSError, subprocess.TimeoutExpired) as error:
+                if identified:
+                    # The managed case leaves any failed guest to its owned outer
+                    # QEMU process. Never stop a VM by an unverified range there.
+                    cleanup = (f'test "$(hostname)" = pve-lab && test "$(cat /etc/pve-dev-lab-id)" = {nonce} '
+                               '&& systemctl stop pve-dev-controller.service pve-dev-host.service')
+                    if not managed:
+                        cleanup += " && for vmid in $(qm list | awk 'NR>1 {print $1}'); do if test \"$vmid\" -ge 9001 && test \"$vmid\" -le 9099; then qm stop \"$vmid\"; fi; done"
+                    stopped = lab.ssh(directory, cleanup, capture_output=True, text=True, timeout=180)
+                    if managed and "error" not in summary:
+                        stopped.check_returncode()
+            except (OSError, subprocess.SubprocessError) as error:
                 (evidence / "cleanup-error.log").write_text(str(error))
-    output = root / "evidence" / directory.name.replace("run-controller-", "real-controller-", 1)
+                if managed and "error" not in summary:
+                    summary["error"] = "Disposable controller cleanup failed"
+                    lab.atomic_json(evidence / "summary.json", summary)
+                    raise
+    if managed and (process.returncode != 0 or not summary["nested_guest_boot_verified"]):
+        summary["error"] = "managed-test requires verified guest boot and clean outer shutdown"
+        lab.atomic_json(evidence / "summary.json", summary)
+        raise RuntimeError(summary["error"])
+    summary["seconds"] = round(time.monotonic() - started, 1)
+    summary["complete"] = True
+    lab.atomic_json(evidence / "summary.json", summary)
+    output = root / "evidence" / directory.name.replace("run-", "real-", 1)
     shutil.copytree(evidence, output)
     print(f"Real controller evidence: {output}", flush=True)

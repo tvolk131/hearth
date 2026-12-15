@@ -1,67 +1,57 @@
 # Hearth
 
-Hearth lets a small group share one or more [Proxmox VE](https://www.proxmox.com/en/proxmox-virtual-environment) hosts. Each person gets a bounded budget of disk, memory and CPU, and manages their own VMs from a native macOS app or a CLI. Administrators create accounts, set budgets and handle maintenance such as disk resizing and migration between hosts.
+Hearth lets a small group share one or more [Proxmox VE](https://www.proxmox.com/en/proxmox-virtual-environment) hosts. Administrators assign disk, memory and CPU budgets. Members can create a VM from an approved image, start it, connect over SSH and delete it when they finish. The native macOS app and the CLI use the same controller.
 
-The core design goal is that **nothing happens twice and nothing is silently lost**. Every change is written as a durable intent before it runs, then verified against the real host before it's marked done. Any step whose outcome is uncertain blocks for an administrator instead of guessing.
+**0.1.0 release candidate.** Try the simulator first. The fresh installer and managed guest lifecycle still need qualification on a disposable x86-64 Proxmox node. Existing deployments require a separate migration review. See the [release checklist](docs/release.md).
 
-> **Status: experimental.** Hearth runs a real two-host deployment, but its interfaces, storage format and binary names (`pve-dev*`) will change. Don't point it at a host whose existing VMs you can't afford to have inspected or adopted carefully.
+## Try it locally
 
-## Components
-
-| Binary | Runs on | Role |
-| --- | --- | --- |
-| `hearthd` | each Proxmox host, unprivileged | Controller: accounts, budgets, request admission, authenticated [iroh](https://iroh.computer) RPC. State in [redb](https://www.redb.org). |
-| `hearth-host` | each Proxmox host, root | Privileged helper: performs Proxmox/ZFS changes from a separate recovery journal, accepting only scoped, fingerprinted jobs. |
-| `hearth` | client | CLI for users and admins. JSON on stdout; exit 0 success, 2 rejected by server, 1 local or transport error. |
-| `hearth-ops` | host, root | Offline maintenance: paired backups, verification, quarantined restores and managed-adoption preparation. The `expand-compute` and `offline-shrink-reconcile` subcommands also run on an operator workstation and produce new quarantined state (raised compute ceilings, or reconciliation of an independently verified offline shrink) from a backup bundle; they never touch disks, live state or workers. |
-| `hearth-inventory` | client | Read-only discovery of existing hosts into a separate observation store. |
-| `macos/` | client | SwiftUI app. Drives `hearth` and never reads keys or databases itself. |
-
-There is no shared database or consensus between hosts: each host's controller is independent, and the app talks to each one directly.
-
-## Quick start (development)
+With Rust, Python 3.11+ and a free loopback port, run these commands from the checkout. The demo creates temporary keys and state and starts the real controller and helper with simulated infrastructure.
 
 ```sh
 cargo build --locked --bins
-cargo test --locked
+python3 scripts/test-control-local.py --serve
+```
 
+Leave that terminal open. In another terminal, use the administrator profile path printed by the demo.
+
+```sh
 export PATH="$PWD/target/debug:$PATH"
-hearth identity new --path ~/.config/hearth/device.key
-hearth --help
+export HEARTH_PROFILE=/path/printed/by/the/demo.json
+hearth whoami
+hearth budget
+hearth vm list
+hearth operations --limit 10
 ```
 
-Run the local end-to-end check of the real daemon, helper and CLI against a simulated Proxmox backend:
+On macOS 14 or later with Xcode or Command Line Tools, run `swift run --package-path macos Hearth`. In Settings, select the built CLI and add the demo controller profile. Stop the demo with Ctrl-C to remove the temporary environment. A simulated VM has no bootable OS or SSH service.
 
-```sh
-python3 scripts/test-control-local.py --quota --user-deletion
-```
+## Use a managed controller
 
-Build and test the macOS app (needs Xcode or the Command Line Tools):
+- **Members** can start in [Settings → Set Up This Mac](macos/README.md#connect-this-mac) or use [the CLI](docs/cli.md#join-a-controller). Generate a device identity locally, share only its public ID, then verify the invitation against the server ID received separately. Guest creation takes an Ed25519 **public** SSH key.
+- **Administrators** can follow the [fresh installation guide](docs/install.md) and [managed operations guide](docs/persistent-management.md). The defaults allow only loopback connections and administrator mutations. Choose network access and member self-service explicitly during setup. Inviting a device enrolls it immediately.
+- **Operators** should keep [paired backups and independent receipts](docs/deployment-recovery.md) as well as separate VM backups. Physical restores stay quarantined. Disk resizing and cross-host migration are outside the managed backend's supported operations.
 
-```sh
-bash scripts/check-swift.sh
-```
+## How it works
 
-`nix develop ./nix#checks` provides the same toolchain CI uses; `bash scripts/check.sh` runs every fast check.
+Each host has an independent controller and helper. There is no shared database between hosts. The app can show several controllers together while keeping each action bound to its original server and device.
 
-## Testing tiers
+| Component | Responsibility |
+| --- | --- |
+| `hearthd` | Unprivileged account, quota and operation controller. Authenticates devices over [iroh](https://iroh.computer) and persists accepted work in [redb](https://www.redb.org). |
+| `hearth-host` | Root helper. Validates jobs against the pinned host scope and journals Proxmox and ZFS effects. |
+| `hearth` | CLI with profiles, operation tracking, terminal summaries and JSON for scripts. |
+| `Hearth.app` | SwiftUI client with bundled command line tools and a private pending-request ledger. |
+| `hearth-ops` | Offline backup, verification, recovery review, retention and scoped administrative preparation. |
+| `hearth-inventory` | Separate read-only SSH discovery store. Observations grant no control over a guest. |
 
-1. **Simulated** (`cargo test`, every push): the controller and helper run against an in-memory Proxmox/ZFS world with crash injection at each step boundary.
-2. **Local processes** (`scripts/test-control-local.py`, every push): real binaries talking over real sockets and iroh.
-3. **Disposable Proxmox** (`lab/lab.py guest-test`, nightly): boots Proxmox VE under QEMU and runs real VM lifecycles, quota enforcement and recovery. See `lab/README.md`.
+The controller commits an operation and its resource claims before acknowledging it. The helper records intent before external effects and checks the result. If evidence is ambiguous, the operation can block with its claims intact. After a missing reply, check status or retry with the same request ID and identical parameters.
 
-## Documentation
+## Engineering and verification
 
-- [`docs/control-plane.md`](docs/control-plane.md): architecture, authority and commands
-- [`docs/host.md`](docs/host.md): the privileged helper's wire contract and execution model
-- [`docs/state-machine-audit.md`](docs/state-machine-audit.md): adversarial recovery review and its fixes
-- [`docs/persistent-management.md`](docs/persistent-management.md): the managed backend for real hosts
-- [`docs/deployment-recovery.md`](docs/deployment-recovery.md): backups and restores
-- [`docs/storage-retention.md`](docs/storage-retention.md): storage format, migration, paging and history retention
-- Feature notes: [disk shrink](docs/disk-shrink.md), [quota editing](docs/quota-editing.md), [user deletion](docs/user-deletion.md), [stopped migration](docs/stopped-migration.md), [discovery](docs/discovery.md)
-
-Dated validation runs and project history are in [`CHANGELOG.md`](CHANGELOG.md). Some feature notes ([physical trial](docs/physical-trial.md), [migration spike](docs/migration-spike.md), [state-machine audit](docs/state-machine-audit.md)) are reports of a specific run or review and are kept as historical records.
-
-## License
+- [Control plane](docs/control-plane.md), [helper execution](docs/host.md) and [storage and retention](docs/storage-retention.md)
+- [Quota changes](docs/quota-editing.md), [empty-account deletion](docs/user-deletion.md) and [read-only discovery](docs/discovery.md)
+- [Release builds and tests](docs/release.md) and [disposable Proxmox lab](lab/README.md)
+- [Changelog](CHANGELOG.md), [historical deployment notes](docs/history/managed-fleet.md) and [recovery audit](docs/state-machine-audit.md)
 
 Hearth is released under the [MIT License](LICENSE). Copyright (c) 2026 Tommy Volk.

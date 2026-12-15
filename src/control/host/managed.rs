@@ -2,6 +2,9 @@
 use super::*;
 use crate::control::JobKind;
 
+#[path = "inventory.rs"]
+pub(super) mod inventory;
+
 pub(super) async fn verify_initial_imports(backend: &Backend, binding: &HostBinding) -> Result<()> {
     let Some(managed) = &binding.managed else {
         return Ok(());

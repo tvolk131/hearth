@@ -50,7 +50,7 @@ final class ServerRegistry {
   private let emptySession = ServerSession()
 
   @ObservationIgnored weak var lifecycle: ServerSessionLifecycle?
-  @ObservationIgnored private let client: RpcClient
+  @ObservationIgnored let client: RpcClient
   @ObservationIgnored private let observationClient: ObservationClient
   @ObservationIgnored private let settingsStore: SettingsStore
 

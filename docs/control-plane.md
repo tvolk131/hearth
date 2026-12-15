@@ -1,6 +1,6 @@
-# Experimental control plane
+# Control plane
 
-This is an experimental control plane, not a production-qualified installation. It never connects to a Proxmox host automatically. The helper has three real backends, each bound to an explicit root-owned configuration: the disposable `lab` backend described here (only the authenticated `pve-lab` environment, `labpool`, and VM IDs 9001–9099, with tiny lab policy limits), the scoped `physical_trial` backend ([physical-trial-backend.md](physical-trial-backend.md)) and the `managed` backend for real hosts ([persistent-management.md](persistent-management.md)). A simulated backend serves local tests.
+The [managed backend](persistent-management.md) runs on a host with a root-pinned configuration. This page uses the disposable `lab` backend for examples, with a separate `pve-lab` environment, `labpool` and VM IDs 9001–9099. A [physical trial](physical-trial-backend.md) has a narrower explicitly approved scope. The local process tests use simulated infrastructure.
 
 The project history, including dated validation runs, is in [CHANGELOG.md](../CHANGELOG.md).
 
@@ -20,10 +20,10 @@ SwiftUI app ── typed JSON over stdin/stdout ── hearth
                                         helper redb    Proxmox + ZFS
 ```
 
-- The server derives the user from the authenticated iroh device public key, never a caller-supplied user name. Erin is bootstrapped as administrator; only administrators can create accounts and enroll/revoke devices. Members see and manage their own resources only.
+- The server derives the user from the authenticated iroh device public key, never a caller-supplied user name. The managed configuration pins the bootstrap administrator. Only administrators create accounts and enroll or revoke devices. Member actions are scoped to their own resources and require explicit enablement for managed hosts.
 - Clients hold their own private device key and a profile pinning the server public key, environment nonce, and connection route. Private keys are mode 0600. A route is not an authentication credential.
 - Loopback is the default transport. `direct` enables explicit IP connectivity without relays/discovery. `public` opts into iroh's public network configuration; it is not exercised by the lab tests. No public listener or production service is installed by a local test.
-- The daemon owns authorization, request deduplication, admission accounting, and accepted intents. It has no Proxmox root credentials. The root helper independently validates the lab, operation shapes, resource ownership and immutable job fingerprints before executing a fixed operation set. There is no arbitrary shell/command RPC.
+- The daemon owns authorization, request deduplication, admission accounting, and accepted intents. It has no Proxmox root credentials. The root helper independently validates the environment, operation shapes, resource ownership and immutable job fingerprints before executing a fixed operation set. There is no arbitrary shell/command RPC.
 - Proxmox and ZFS are the physical enforcement layer. The daemon's admission policy also prevents accepting collectively over-budget pending requests. Neither enforcement layer replaces the other.
 
 ## Durable state and recovery
@@ -37,19 +37,21 @@ The authoritative `state.redb` lives on the controller host in its private data 
 
 Transport failures do not imply an operation failed. Retry a mutation with **the same request ID and identical parameters**. Reusing an ID with different parameters conflicts. IDs are scoped to the authenticated user. Client cancellation stops waiting; it does not cancel accepted server work. Revocation stops subsequent requests but does not roll back already accepted operations.
 
-Not every external failure can be retried safely. An uncertain effect without sufficient durable proof is **blocked pending investigation**, retaining its claims. The helper checks GUIDs, VM identity, device topology, ownership markers, and task evidence; it does not adopt a resource solely because its name matches. Same-boot ambiguous absent effects do not trigger speculative retries. There is deliberately no generic force/retry/unblock endpoint in this prototype.
+Not every external failure can be retried safely. An uncertain effect without sufficient durable proof is **blocked pending investigation**, retaining its claims. The helper checks GUIDs, VM identity, device topology, ownership markers, and task evidence; it does not adopt a resource solely because its name matches. Same-boot ambiguous absent effects do not trigger speculative retries. There is deliberately no generic force/retry/unblock endpoint in Hearth.
 
 The helper sorts every step failure into one of three classes. **Retryable** failures (reads, observations and command transport while no effect intent is outstanding) back off from 2 s, doubling to at most 60 s, and block only once one step has kept failing for 30 minutes. The first-failure time and attempt count are journaled, so the budget survives restarts. **Permanent** refusals (validation, admission) block with that class recorded. Everything else is **ambiguous** and blocks as before. When an effect command itself returns an error, the helper reconciles it exactly like a crash: it observes once and verifies only on an exact match, otherwise it blocks. When `submit` refuses a job before journaling it, the helper returns the typed wire code `rejected`. The controller then ends the operation as terminal `failed` with the helper's reason and releases its claims; transport failures still leave it queued. Only the local helper's typed ambiguity moves a not-yet-committed migration to blocked; a peer's error text never does. On SIGTERM/SIGINT the helper starts no new step and lets the step in flight finish (up to 15 minutes); a second signal exits immediately. The service manager's stop timeout must exceed that grace period.
 
-Do not delete or reinitialize either database to clear a blocked operation. Loss of one database is not a clean slate. Stop both services and preserve both journals and the actual infrastructure for investigation. `hearth-ops` now supports a paired offline logical export and a fresh, quarantined restore; see `deployment-recovery.md`. Both startup paths refuse restored state pending independent infrastructure reconciliation. Reconciliation and restore activation remain unimplemented; copying a live database is not a supported backup.
+Do not delete or reinitialize either database to clear a blocked operation. Loss of one database is not a clean slate. Stop both services and preserve both journals and the actual infrastructure for investigation. `hearth-ops` now supports a paired offline logical export and a fresh, quarantined restore; see `deployment-recovery.md`. Both startup paths refuse restored state. `recover-offline` works on cold copies and `review-restore` compares staged records with retained evidence. Only a pristine bootstrap simulator can be activated with a new identity. Physical restores require independent infrastructure and revocation reconciliation.
 
-## Resource policy
+## Resource policy in the disposable lab
+
+For the corresponding managed policy, see [managed provisioning](persistent-management.md#provisioning-and-lifecycle). The following names, ranges and optional disk features are lab-specific.
 
 - Each user receives `labpool/control/USER`, with ZFS quota and reservation set to that user's budget, and a non-sparse Proxmox storage entry `ctl-USER`.
 - Administrators can edit an existing positive lab policy using revision-checked `update_user_policy`. The owner is frozen while pending/blocked, admission holds the larger previous/target commitments, and contraction releases capacity only after helper verification. See `quota-editing.md` for the actual usage/metadata floor, crash recovery, compatibility and qualification limits. This is not guest disk resizing.
 - Each VM receives a thick root zvol and a cloud-init zvol. Admission charges root size plus cloud-init and metadata allowance. Per-user VM counts and aggregate CPU/RAM allocations include all non-deleted machines, conservatively including stopped machines.
 - Minimum memory admission is bounded per user and globally; maximum configured memory is bounded per user. Proxmox receives VM memory/balloon settings. Guest ballooning is not a guarantee against host memory pressure; production needs operating headroom, ZFS ARC policy and pressure monitoring.
-- CPU cores and `cpuunits` are set per VM. The prototype does not implement a per-person cgroup CPU scheduler, so many VMs can receive more total weight than one VM. CPU sharing is not strict per-user aggregate fairness.
+- CPU cores and `cpuunits` are set per VM. Hearth does not implement a per-person cgroup CPU scheduler, so many VMs can receive more total weight than one VM. CPU sharing is not strict per-user aggregate fairness.
 - Administrator-only offline shrink for supported image guests and a distinct graceful shutdown action are documented in `disk-shrink.md`. Shrink retains the original and its workspace claim until explicit guest verification and recovery removal; it never contracts the user budget automatically. Offline disk expansion exists only under explicitly scoped configurations ([maintenance-features.md](maintenance-features.md)); snapshots, clones and automatic drift repair are not exposed. The default create flow retains blank root disks. An opt-in `guest` specification selects a distinct durable pinned-image import flow with owner SSH/cloud-init on a harness-provisioned isolated bridge; see `bootable-guests.md`. Both flows leave VMs initially stopped. A running status alone is not OS/SSH readiness.
 - VM state in the catalog is the last verified operation outcome, not a continuous live inventory. Out-of-band changes are checked before mutations but are not continuously reflected in the dashboard.
 
@@ -73,7 +75,7 @@ hearth --profile /absolute/private/lab-profile.json vm create \
 hearth --profile /absolute/private/lab-profile.json operations
 hearth --profile /absolute/private/lab-profile.json vm start \
   --request-id ANOTHER_ID --vm-id 9001
-hearth --profile /absolute/private/lab-profile.json vm stop \
+hearth --profile /absolute/private/lab-profile.json vm stop --confirm-stop \
   --request-id STOP_ID --vm-id 9001
 hearth --profile /absolute/private/lab-profile.json vm delete \
   --request-id DELETE_ID --vm-id 9001 --confirm-delete
@@ -81,7 +83,7 @@ hearth --profile /absolute/private/lab-profile.json vm delete \
 
 Verify the server key and environment through a trusted channel before creating a profile; copying values from an untrusted descriptor does not establish trust. Account/device commands are under `create-user`, `enroll-device`, and `revoke-device`; use `--help` for their required flags. The GUI uses `--profile PATH rpc` with one typed JSON request on stdin, a JSON response on stdout, exit 0 for success and 2 for a server rejection. Exit 1 means a local/transport failure, not proof that a mutation was not accepted.
 
-Device enrollment uses new iroh identities, not the existing SSH keys. SSH access to a guest is separate from permission to manage that guest. There is no automatic import of the three existing production users or VMs.
+Device enrollment uses new iroh identities, not the existing SSH keys. SSH access to a guest is separate from permission to manage that guest. The fresh installer never adopts existing accounts or VMs. See [profiles and invitations](cli.md).
 
 `hearth-inventory` provides a separate read-only inventory and explicit ownership-mapping workflow (`discovery.md`). Its dedicated redb file stores observations only: even a confirmed import never creates controller users, VMs or operations, and never authorizes management. It is not a production adoption/write path.
 
@@ -111,8 +113,8 @@ Both macOS and Linux produce static musl binaries at that same path, avoiding Ni
 
 The real controller suite runs the network daemon unprivileged inside QEMU and the separate helper as root. It checks actual reservations for three users, ZFS quota rejection, ownership enforcement, create/start/stop/delete, post-acceptance daemon SIGKILL recovery, device revocation and exact VM/zvol inventories. Forwarded SSH and iroh ports bind only to host loopback. The CLI speaks real iroh across the virtual network. Successful evidence is copied to `evidence/real-controller-*/`, excluding private keys and disks; failed-run diagnostics remain in `.lab/run-controller-*/evidence/`. These tests are not evidence of production suitability or of bootable cloud-image provisioning.
 
-`.github/workflows/checks.yml` declares Linux Rust/recovery/process tests, macOS Swift-to-Rust integration, and a real Proxmox software-emulation suite. The Linux and macOS jobs run on every pull request and every push to `main`; the real-Proxmox job runs nightly and on manual dispatch.
+The [checks workflow](../.github/workflows/checks.yml) runs Linux and macOS integration on pull requests and pushes to main. The nightly guest suite uses KVM for the outer Proxmox VM. The separate managed suite requires another level of KVM inside Proxmox and runs only when selected on manual dispatch.
 
-## Remaining production gates
+## Qualification
 
-The `managed` backend ([persistent-management.md](persistent-management.md)) adds an explicit root-owned environment binding, real-sized allocations and reviewed adoption of existing VMs. Still open: reviewed networking/SSH enrollment and image lifecycle policy beyond the pinned image catalog, helper privilege/socket review and an independent security review, audited reconciliation for blocked operations other than a failed start, independently reconciled restore activation, versioned database/operation-plan upgrade migrations, and tested restore plus host reboot/failure behavior. Add continuous inventory drift observation, bounded history/pagination and request rate limits. Public relay traversal, distributable app bundling/signing/notarization and actual Linux service installation/reboot are not claimed as tested. Lab systemd templates exist in `deploy/systemd/`; they do not install or qualify a production service.
+The [release checklist](release.md) separates process tests, managed guest qualification and systemd installation. See [the host contract](host.md) for scheduling limits and [storage retention](storage-retention.md) for indexed history and offline pruning. Continuous drift observation, request rate limits, public relay qualification, physical restore activation and independent review of the helper privilege boundary remain open.

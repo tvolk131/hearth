@@ -92,7 +92,9 @@ def main():
         descriptor = state / "server.json"
         wait_for(lambda: descriptor.exists(), "controller descriptor")
         server_id = json.loads(descriptor.read_text())["endpoint"]["id"]
-        for name in identities:
+        # The member should only need their new local key, the invitation and
+        # the separately verified controller ID. Never stage an admin profile for them.
+        for name in ("erin", "unknown"):
             command(client, "profile", "--identity", directory / f"{name}.key", "--server", descriptor,
                     "--expected-server", server_id, "--output", profiles[name])
 
@@ -120,7 +122,17 @@ def main():
         invoke("unknown", {"action": "dashboard"}, "forbidden")
         verified("erin", invoke("erin", {"action": "create_user", "request_id": "person", "user_id": "frank", "budget_mib": 128,
                                         "min_memory_budget_mib": 256, "max_memory_budget_mib": 1024, "max_cores": 8, "max_vms": 4}))
-        invoke("erin", {"action": "enroll_device", "user_id": "frank", "endpoint_id": identities["frank"], "label": "Test device"})
+        invitation = directory / "frank.invite.json"
+        command(client, "--profile", profiles["erin"], "invite", "--user-id", "frank",
+                "--endpoint-id", identities["frank"], "--label", "Test device", "--output", invitation)
+        command(client, "join", "--identity", directory / "frank.key", "--invitation", invitation,
+                "--expected-server", server_id, "--output", profiles["frank"])
+        assert invoke("frank", {"action": "whoami"})["user_id"] == "frank"
+        assert "devices" not in invoke("frank", {"action": "dashboard"})
+        invoke("frank", {"action": "list_devices"}, "forbidden")
+        devices = json.loads(command(client, "--profile", profiles["erin"], "devices").stdout)["result"]
+        assert any(d["endpoint_id"] == identities["frank"] and not d["revoked"] for d in devices)
+        checks.append("device_bound_invitation_join_and_admin_device_visibility")
         checks.append("real_process_authentication_and_async_bootstrap")
         request = {"action": "create_vm", "request_id": "durable-create", "name": "dev-frank", "disk_mib": 32,
                    "memory_mib": 128, "min_memory_mib": 128, "cores": 1, "owner": None}
@@ -232,7 +244,7 @@ def main():
             assert invoke("unknown", {"action": "whoami"})["ready"]
             verified("unknown", invoke("unknown", {"action": "vm_action", "request_id": "explicit-member-vm-delete", "vm_id": vm["vm_id"], "kind": "delete"}))
             helper.send_signal(signal.SIGSTOP)
-            cli = command(client, "--profile", profiles["erin"], "delete-user", "--request-id", "empty-member-retire",
+            cli = command(client, "--profile", profiles["erin"], "delete-user", "--confirm-delete", "--request-id", "empty-member-retire",
                           "--user-id", "trial-user", "--expected-revision", "0")
             accepted = json.loads(cli.stdout)["result"]
             retired = next(user for user in invoke("erin", {"action": "dashboard"})["users"] if user["user_id"] == "trial-user")

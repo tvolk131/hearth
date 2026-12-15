@@ -80,15 +80,26 @@ public struct RpcClient: Sendable {
     onState: (@Sendable (RpcSendState) async -> Void)? = nil,
     shouldLaunch: (@Sendable () async -> Bool)? = nil
   ) async throws(RpcFailure) -> ProcessResult {
-    var invocation = try invocation(for: request, configuration: configuration)
+    try await runQueued(
+      invocation(for: request, configuration: configuration),
+      deviceId: configuration.expectedIdentity?.deviceId ?? "unverified",
+      isMutation: request.isMutation, onState: onState, shouldLaunch: shouldLaunch)
+  }
+
+  func runQueued(
+    _ command: ProcessInvocation, deviceId: String, isMutation: Bool,
+    onState: (@Sendable (RpcSendState) async -> Void)? = nil,
+    shouldLaunch: (@Sendable () async -> Bool)? = nil
+  ) async throws(RpcFailure) -> ProcessResult {
+    var invocation = command
     let started = ProcessInfo.processInfo.systemUptime
-    let readBudget = request.isMutation ? nil : min(30, configuration.limits.timeout)
+    let readBudget = isMutation ? nil : min(30, command.limits.timeout)
     // Every short-lived CLI creates an iroh endpoint. Concurrent endpoints
     // with the same device key can replace one another's relay route, even
     // when connecting to different servers. Keep network calls sequential.
-    let queue = await queues.queue(for: configuration.expectedIdentity?.deviceId ?? "unverified")
+    let queue = await queues.queue(for: deviceId)
     await onState?(.queued)
-    guard await queue.acquire(UUID(), priority: request.isMutation, timeout: readBudget) else {
+    guard await queue.acquire(UUID(), priority: isMutation, timeout: readBudget) else {
       if Task.isCancelled { throw .cancelled }
       // No child ran: this is a queue wait, not a process timeout.
       throw .queueTimedOut
@@ -130,11 +141,36 @@ public struct RpcClient: Sendable {
       switch error {
       case .launchFailed(let reason): throw .launchFailed(reason)
       case .timedOut:
-        throw .timedOut(seconds: Int((readBudget ?? configuration.limits.timeout).rounded()))
+        throw .timedOut(seconds: Int((readBudget ?? command.limits.timeout).rounded()))
       case .cancelled: throw .cancelled
       case .stdoutOverflow: throw .outputTooLarge
       }
     }
+  }
+
+  func runLocal(_ invocation: ProcessInvocation) async throws(RpcFailure) -> Data {
+    let result: ProcessResult
+    do {
+      result = try await runner.run(invocation)
+    } catch {
+      switch error {
+      case .launchFailed(let reason): throw .launchFailed(reason)
+      case .timedOut: throw .timedOut(seconds: Int(invocation.limits.timeout.rounded()))
+      case .cancelled: throw .cancelled
+      case .stdoutOverflow: throw .outputTooLarge
+      }
+    }
+    return try Self.commandOutput(result)
+  }
+
+  static func commandOutput(_ result: ProcessResult) throws(RpcFailure) -> Data {
+    guard !result.stdoutOverflowed else { throw .outputTooLarge }
+    guard result.terminationStatus == 0 && !result.terminatedBySignal else {
+      throw .processFailed(
+        status: result.terminationStatus, signaled: result.terminatedBySignal,
+        stderr: SafeText.tail(result.stderr, limit: 1_500))
+    }
+    return result.stdout
   }
 
   public func profileIdentity(configuration: RpcConfiguration) async throws(RpcFailure)
@@ -144,24 +180,8 @@ public struct RpcClient: Sendable {
       executableURL: configuration.executableURL,
       arguments: ["--profile", configuration.profilePath, "profile-info"], standardInput: Data(),
       environment: environment, limits: configuration.limits)
-    let result: ProcessResult
-    do {
-      result = try await runner.run(invocation)
-    } catch {
-      switch error {
-      case .launchFailed(let reason): throw .launchFailed(reason)
-      case .timedOut: throw .timedOut(seconds: Int(configuration.limits.timeout.rounded()))
-      case .cancelled: throw .cancelled
-      case .stdoutOverflow: throw .outputTooLarge
-      }
-    }
-    guard !result.stdoutOverflowed else { throw .outputTooLarge }
-    guard result.terminationStatus == 0 && !result.terminatedBySignal else {
-      throw .processFailed(
-        status: result.terminationStatus, signaled: result.terminatedBySignal,
-        stderr: SafeText.tail(result.stderr, limit: 1_500))
-    }
-    guard let identity = try? JSONDecoder().decode(ServerIdentity.self, from: result.stdout),
+    let data = try await runLocal(invocation)
+    guard let identity = try? JSONDecoder().decode(ServerIdentity.self, from: data),
       identity.isValid
     else {
       throw .malformedResponse(
@@ -188,11 +208,20 @@ public struct RpcClient: Sendable {
 
   public func submit(
     _ request: RpcRequest, configuration: RpcConfiguration,
+    invitationOutput: URL? = nil,
     onState: (@Sendable (RpcSendState) async -> Void)? = nil,
     shouldLaunch: (@Sendable () async -> Bool)? = nil
   ) async throws(RpcFailure) -> MutationAcknowledgement {
     guard request.isMutation else {
       throw .configuration("Only mutation requests can be submitted.")
+    }
+    if let invitationOutput {
+      guard case .enrollDevice(let device) = request else {
+        throw .configuration("Only a reviewed device enrollment can export an invitation.")
+      }
+      return try await invite(
+        device, output: invitationOutput, configuration: configuration,
+        onState: onState, shouldLaunch: shouldLaunch)
     }
     let result = try await execute(
       request, configuration: configuration, onState: onState, shouldLaunch: shouldLaunch)

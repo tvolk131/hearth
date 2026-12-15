@@ -91,6 +91,44 @@ class GuestSshTests(unittest.TestCase):
                 self.assertTrue(popen.call_args.kwargs["stdout"].closed)
                 self.assertTrue(popen.call_args.kwargs["stderr"].closed)
 
+    def test_guest_test_keeps_lab_owner_storage_and_lifecycle(self):
+        calls = []
+        digest = "a" * 64
+
+        def invoke(actor, request):
+            self.assertEqual(actor, "erin")
+            calls.append(request)
+            if request["action"] == "list_vms":
+                return [{"vm_id": 9001, "state": "deleted"}]
+            return {"operation_id": request["request_id"], "vm_id": 9001}
+
+        def remote(command, **options):
+            if command.startswith("zfs get"):
+                self.assertIn("labpool/control/labdev/vm-9001-disk-0", command)
+                return mock.Mock(stdout="quota\t5368709120\nreservation\t5368709120\n"
+                                 "volsize\t4294967296\nrefreservation\t4294967296\n"
+                                 f"org.pve-dev:image\t{digest}")
+            if command.startswith("qemu-img compare"):
+                self.assertIn("/dev/zvol/labpool/control/labdev/vm-9001-disk-0", command)
+            else:
+                self.assertTrue(command.startswith("zfs list"))
+            return mock.Mock(stdout="")
+
+        def boot(lab, directory, evidence, vm_id, address, key, wrong_key, start, timeout, summary):
+            self.assertEqual((vm_id, address), (9001, "10.77.0.11"))
+            start()
+
+        checks = []
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(guest_suite, "guest_keys", return_value=("owner", "wrong", "public")), \
+                mock.patch.object(guest_suite, "verify_boot", side_effect=boot):
+            guest_suite.run(self.lab, self.directory, pathlib.Path(temporary), invoke, mock.Mock(),
+                            remote, 60, digest, {}, checks.append)
+        self.assertEqual(calls[0]["user_id"], "labdev")
+        self.assertEqual(calls[1]["owner"], "labdev")
+        self.assertEqual([r["kind"] for r in calls if "kind" in r], ["start", "stop", "delete"])
+        self.assertEqual(len(checks), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

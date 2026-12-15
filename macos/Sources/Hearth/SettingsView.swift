@@ -9,19 +9,29 @@ struct SettingsView: View {
     @State private var baselineRevision: UUID?
     @State private var isInspecting = false
     @State private var inspectionFailure: RpcFailure?
+    @State private var showingSetup = false
+
+    private var setupIssue: String? {
+        if baselineRevision != model.settingsRevision {
+            return "Settings changed in another window. Revert to the latest settings to begin."
+        }
+        if draft != model.settings { return "Save or revert your settings before starting setup." }
+        if draft.servers.count >= 32 { return "Remove a server before adding another one." }
+        return draft.deviceSetupIssue
+    }
 
     var body: some View {
         Form {
-            Section("Backend") {
-                pathRow(title: "hearth executable", path: $draft.executablePath,
-                        prompt: "/usr/local/bin/hearth", choose: chooseExecutable)
-                pathRow(title: "Inventory executable", path: Binding(
-                    get: { draft.inventoryExecutablePath ?? "" }, set: { draft.inventoryExecutablePath = $0 }),
-                    prompt: "hearth-inventory beside hearth", choose: chooseInventoryExecutable)
-                Text("Read-only hosts use hearth-inventory. Leave its path empty to use the executable beside hearth.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("Rust opens profiles and private keys. The app stores profile paths and public server, environment, and device identities.")
-                    .font(.caption).foregroundStyle(.secondary)
+            Section("Device setup") {
+                HStack {
+                    Text("Create a device identity or join a server with an invitation from your administrator.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Set Up This Mac…", systemImage: "laptopcomputer") { showingSetup = true }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isInspecting || setupIssue != nil)
+                }
+                DisabledReason(text: setupIssue)
             }
             Section("Servers") {
                 if !draft.servers.isEmpty {
@@ -63,16 +73,16 @@ struct SettingsView: View {
                     pathRow(title: "Profile JSON", path: Binding(
                         get: { draft.servers[index].profilePath },
                         set: { draft.servers[index].profilePath = $0; draft.servers[index].identity = nil; draft.servers[index].observationIdentity = nil }),
-                        prompt: "/Users/you/.config/pve-dev/profile.json", choose: chooseProfile)
+                        prompt: "/Users/you/.config/hearth/profile.json", choose: chooseProfile)
                     if let identity = draft.servers[index].observationIdentity, draft.servers[index].isReadOnly {
                         LabeledContent("Node") { identityText(identity.node) }
                         LabeledContent("SSH host key") { identityText(identity.hostKeySha256) }
                         LabeledContent("Machine ID hash") { identityText(identity.machineIdSha256) }
                         LabeledContent("ZFS pool GUID") { identityText(identity.zpoolGuid) }
                     } else if let identity = draft.servers[index].identity {
-                        LabeledContent("Server ID") { identityText(identity.serverId) }
+                        OnboardingPublicID(title: "Server ID", value: identity.serverId)
                         LabeledContent("Environment") { identityText(identity.environment) }
-                        LabeledContent("Device ID") { identityText(identity.deviceId) }
+                        OnboardingPublicID(title: "Device ID", value: identity.deviceId)
                     } else {
                         Text("This profile needs inspection before the app can connect.").foregroundStyle(.secondary)
                     }
@@ -91,6 +101,23 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             .disabled(isInspecting)
+            Section("Command line tools") {
+                pathRow(title: "hearth executable", path: $draft.executablePath,
+                        prompt: "/usr/local/bin/hearth", choose: chooseExecutable)
+                pathRow(title: "Inventory executable", path: Binding(
+                    get: { draft.inventoryExecutablePath ?? "" }, set: { draft.inventoryExecutablePath = $0 }),
+                    prompt: "hearth-inventory beside hearth", choose: chooseInventoryExecutable)
+                let bundled = AppSettings.bundledExecutablePath()
+                if !bundled.isEmpty {
+                    Button("Use Bundled Tools") {
+                        draft.executablePath = bundled
+                        draft.inventoryExecutablePath = nil
+                    }.disabled(draft.executablePath == bundled && draft.inventoryExecutablePath == nil)
+                }
+                Text("Use only trusted tools. Hearth passes your profile and key paths to the selected executable. Read-only hosts default to hearth-inventory beside it.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .disabled(isInspecting)
             Section("Requests") {
                 Stepper("Request timeout: \(draft.timeoutSeconds)s", value: $draft.timeoutSeconds,
                         in: AppSettings.timeoutRange, step: 5)
@@ -99,7 +126,7 @@ struct SettingsView: View {
                 Text("Auto-refresh follows the current fleet page or selected server; failed hosts pause until manually refreshed. Enable it from Management ▸ Auto-refresh; it starts off at every launch.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            IssueList(messages: draft.validationIssues())
+            if !draft.servers.isEmpty { IssueList(messages: draft.validationIssues()) }
             HStack {
                 Spacer()
                 Button("Revert") { reload() }
@@ -112,6 +139,11 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 640, height: 760)
         .onAppear { reload() }
+        .sheet(isPresented: $showingSetup) {
+            if let baselineRevision {
+                OnboardingSheet(settings: draft, revision: baselineRevision, didRegister: reload)
+            }
+        }
     }
 
     private func reload() {
@@ -181,7 +213,7 @@ struct SettingsView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.json]
-        panel.message = "Choose the pve-dev profile JSON"
+        panel.message = "Choose the Hearth profile JSON"
         if panel.runModal() == .OK, let url = panel.url,
            let index = draft.servers.firstIndex(where: { $0.id == draft.selectedServerId }) {
             draft.servers[index].profilePath = url.standardizedFileURL.path

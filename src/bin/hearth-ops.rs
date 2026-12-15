@@ -3,13 +3,18 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use hearth::control::{
-    maintenance::{self, Pins},
+    maintenance::{
+        self, Pins,
+        recovery::{RestoreReview, StoppedPair},
+    },
     retention::DEFAULT_RETENTION_DAYS,
 };
 
 #[derive(Parser)]
 #[command(
-    about = "Offline paired controller/helper backup, QUARANTINED restoration and history retention; never activates workers"
+    version,
+    name = "hearth-ops",
+    about = "Offline paired recovery, quarantined restoration and history retention. Never starts workers"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,8 +41,83 @@ impl Expected {
     }
 }
 
+#[derive(Args)]
+struct Restored {
+    #[arg(long)]
+    bundle: PathBuf,
+    #[arg(long)]
+    expected_bundle: String,
+    /// Existing quarantined output of hearth-ops restore.
+    #[arg(long)]
+    restored: PathBuf,
+    #[command(flatten)]
+    expected: Expected,
+}
+
+impl Restored {
+    fn review<'a>(&'a self, pins: &'a Pins, current: Option<StoppedPair<'a>>) -> RestoreReview<'a> {
+        RestoreReview {
+            bundle: &self.bundle,
+            expected_bundle: &self.expected_bundle,
+            restored: &self.restored,
+            pins,
+            current,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Allow native redb recovery on private working copies, then export a
+    /// strictly verified paired backup. Leaves both stopped originals untouched.
+    RecoverOffline {
+        #[arg(long)]
+        controller_dir: PathBuf,
+        #[arg(long)]
+        helper_dir: PathBuf,
+        #[arg(long)]
+        simulated_world: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, required = true)]
+        external_effects_quiesced: bool,
+        #[command(flatten)]
+        expected: Expected,
+    },
+    /// Re-read the quarantined databases and print sensitive reconciliation
+    /// evidence. Supply both stopped originals to reject a stale snapshot.
+    ReviewRestore {
+        #[command(flatten)]
+        restore: Restored,
+        #[arg(long, requires = "helper_dir")]
+        controller_dir: Option<PathBuf>,
+        #[arg(long, requires = "controller_dir")]
+        helper_dir: Option<PathBuf>,
+        #[arg(long, requires = "controller_dir")]
+        simulated_world: Option<PathBuf>,
+    },
+    /// Prepare a new, re-keyed loopback simulator from a reviewed bootstrap-only
+    /// restore and matching stopped originals. No physical backends or replay.
+    ActivateSimulation {
+        #[command(flatten)]
+        restore: Restored,
+        #[arg(long)]
+        controller_dir: PathBuf,
+        #[arg(long)]
+        helper_dir: PathBuf,
+        #[arg(long)]
+        simulated_world: PathBuf,
+        /// Independently known sole active administrator device public ID.
+        #[arg(long)]
+        expected_admin: String,
+        /// Digest printed by review-restore with the same stopped originals.
+        #[arg(long)]
+        expected_review: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, required = true)]
+        external_effects_quiesced: bool,
+    },
     PrepareAdoption {
         #[arg(long)]
         bundle: PathBuf,
@@ -145,6 +225,63 @@ enum Command {
 
 fn run() -> Result<()> {
     let receipt = match Cli::parse().command {
+        Command::RecoverOffline {
+            controller_dir,
+            helper_dir,
+            simulated_world,
+            output,
+            external_effects_quiesced,
+            expected,
+        } => {
+            let source = StoppedPair {
+                controller: &controller_dir,
+                helper: &helper_dir,
+                simulated_world: simulated_world.as_deref(),
+            };
+            source.recover_offline(&output, &expected.pins(), external_effects_quiesced)?
+        }
+        Command::ReviewRestore {
+            restore,
+            controller_dir,
+            helper_dir,
+            simulated_world,
+        } => {
+            let paths = controller_dir.as_deref().zip(helper_dir.as_deref());
+            let current = paths.map(|(controller, helper)| StoppedPair {
+                controller,
+                helper,
+                simulated_world: simulated_world.as_deref(),
+            });
+            let review = restore.review(&restore.expected.pins(), current).review()?;
+            println!("{}", serde_json::to_string_pretty(&review)?);
+            return Ok(());
+        }
+        Command::ActivateSimulation {
+            restore,
+            controller_dir,
+            helper_dir,
+            simulated_world,
+            expected_admin,
+            expected_review,
+            output,
+            external_effects_quiesced,
+        } => {
+            let current = StoppedPair {
+                controller: &controller_dir,
+                helper: &helper_dir,
+                simulated_world: Some(&simulated_world),
+            };
+            let receipt = restore
+                .review(&restore.expected.pins(), Some(current))
+                .activate_simulation(
+                    &output,
+                    &expected_review,
+                    &expected_admin,
+                    external_effects_quiesced,
+                )?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            return Ok(());
+        }
         Command::Prune {
             controller_dir,
             helper_dir,

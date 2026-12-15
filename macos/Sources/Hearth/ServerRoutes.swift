@@ -86,6 +86,15 @@ final class ServerRoutes {
     if request != .dashboard && expectedBackend != nil {
       return "Load this controller's dashboard before continuing."
     }
+    // Imported profiles may have no expected backend. A pending bootable create
+    // or managed VM action must still wait for its own dashboard after relaunch.
+    switch request {
+    case .createVm(let value) where value.guest != nil:
+      return "Load this server’s dashboard and approved images before creating a guest."
+    case .vmAction(let value) where (9201...9299).contains(value.vmId):
+      return "Load this server’s dashboard to verify the VM owner and available actions."
+    default: break
+    }
     // Preserve legacy lab/test flows; capability-dependent requests still require a dashboard.
     if request == .listImageCatalog || request.requiredCapability != nil {
       return "Load this server's dashboard before continuing."
