@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   schedule:
-    # Nightly run of the slow nested-Proxmox lab job.
+    # Keep checking the locked PVE environment even when there are no PRs.
     - cron: '17 7 * * *'
   workflow_dispatch:
     inputs:
@@ -75,13 +75,10 @@ jobs:
           if-no-files-found: error
 
   real-proxmox:
-    # Boots a disposable Proxmox VE under KVM on the runner. A cold base-image
-    # build plus the controller/guest suite takes ~30-45 min; with a cached
-    # base it is the suite alone. Still too slow for every push, so it runs
-    # nightly and on demand.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Always test PRs, including new commits and forks, on disposable hosted VMs.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240
     env:
       PVE_LAB_MIN_FREE_GIB: '3'
       # Fail fast if /dev/kvm is unusable instead of silently falling back to
@@ -102,18 +99,13 @@ jobs:
         run: df -h .; free -h
       - name: Base image cache key
         id: base-key
-        # Every input that determines the sealed base: the pinned Debian image
-        # and Proxmox key (inputs.json), the in-guest bootstrap and seal
-        # scripts, the seed/boot/build code, and the pinned QEMU/xorriso
-        # toolchain. Apt repositories are rolling, so the ISO week bounds how
-        # stale the cached Proxmox packages can get.
-        if: inputs.probe_only != true
-        run: echo "key=proxmox-base-v1-${{ runner.os }}-$(date -u +%G-W%V)-${{ hashFiles('lab/inputs.json', 'lab/bootstrap.sh', 'lab/seal.sh', 'lab/lab.py', 'nix/flake.nix', 'nix/flake.lock') }}" >> "$GITHUB_OUTPUT"
+        # Lock the full apt inventory, boot recipe and QEMU toolchain.
+        run: echo "key=proxmox-base-v2-${{ runner.os }}-${{ hashFiles('lab/inputs.json', 'lab/packages.lock', 'lab/bootstrap.sh', 'lab/seal.sh', 'lab/lab.py', 'nix/flake.nix', 'nix/flake.lock') }}" >> "$GITHUB_OUTPUT"
       - name: Restore sealed base image
         id: base-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ steps.base-key.outputs.key || 'proxmox-base-v1-Linux-2026-W51-f24c22a0fd4044f2e7cfe9782fa1ba8634089c1cddfd5abf939b5f2f3b8be58a' }}
+          key: ${{ steps.base-key.outputs.key }}
           # Only the sealed disk, its stamp/package list and the pinned Debian
           # image it is backed by (by absolute path, which is stable on hosted
           # runners). Never the seed ISO or user-data (private host key),
@@ -123,15 +115,14 @@ jobs:
             .lab/base/root.qcow2
             .lab/base/build.json
             .lab/base/packages.txt
-      - name: Build and seal the base image
-        if: steps.base-cache.outputs.cache-hit != 'true'
+      - name: Build or verify the locked and sealed base image
         timeout-minutes: 45
         run: nix develop ./nix --command python3 lab/lab.py build --timeout 1800
       - name: Refuse to cache a base that still holds lab SSH keys
         if: steps.base-cache.outputs.cache-hit != 'true'
         run: python3 -c 'import json, sys; sys.exit("base is not sealed" if "seal_sha256" not in json.load(open(".lab/base/build.json")) else 0)'
       - name: Save sealed base image
-        if: inputs.probe_only != true && steps.base-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.base-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.base-key.outputs.key }}
@@ -189,7 +180,8 @@ jobs:
           retention-days: 7
           path: |
             .lab/nested-kvm.json
-            .lab/run-*/evidence/
+            .lab/run-*/evidence/summary.json
+            .lab/run-*/evidence/guest-image-build.json
             .lab/base/build.json
             .lab/base/packages.txt
             .lab/base/qemu.log

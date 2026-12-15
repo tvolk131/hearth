@@ -234,8 +234,11 @@ class SealTests(unittest.TestCase):
     def stamp(self, home, **changes):
         base = home / "base"
         base.mkdir()
+        (base / "packages.txt").write_text("pve-manager/9\n" + lab.package_lock())
+        (base / "root.qcow2").write_bytes(b"sealed")
         inputs = hashlib.sha256((lab.ROOT / "lab/inputs.json").read_bytes() + (lab.ROOT / "lab/bootstrap.sh").read_bytes()).hexdigest()
-        info = {"schema": 1, "inputs_digest": inputs, "seal_sha256": lab.seal_digest(), "nonce": "c" * 32}
+        info = {"schema": 1, "inputs_digest": inputs, "seal_sha256": lab.seal_digest(), "nonce": "c" * 32,
+                "root_sha256": hashlib.sha256(b"sealed").hexdigest()}
         info.update(changes)
         for key, value in changes.items():
             if value is None:
@@ -260,6 +263,37 @@ class SealTests(unittest.TestCase):
                 lab.build(60)
             fetch.assert_called_once_with()
 
+    def test_warm_build_rejects_missing_or_changed_evidence_and_swapped_disk(self):
+        for name, replacement in (("packages.txt", None), ("packages.txt", "pve-manager/9\n"),
+                                  ("packages.txt", "extra\t1\n" + lab.package_lock()), ("root.qcow2", "swapped")):
+            with self.subTest(name=name, missing=replacement is None), tempfile.TemporaryDirectory() as temporary:
+                home = pathlib.Path(temporary)
+                self.stamp(home)
+                path = home / "base" / name
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_text(replacement)
+                with mock.patch.object(lab, "HOME", home), mock.patch.object(lab, "download") as fetch, \
+                        self.assertRaisesRegex(RuntimeError, "inventory|disk"):
+                    lab.build(60)
+                fetch.assert_not_called()
+
+    def test_fresh_build_rejects_drift_before_sealing_or_stamping(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = pathlib.Path(temporary)
+            changed = lab.package_lock().replace("\t", "\t9", 1)
+            with mock.patch.object(lab, "HOME", home), mock.patch.object(lab, "download"), \
+                    mock.patch.object(lab, "run"), mock.patch.object(lab, "seed"), \
+                    mock.patch.object(lab, "choose_emulation"), mock.patch.object(lab, "boot"), \
+                    mock.patch.object(lab, "ready"), mock.patch.object(lab, "ssh") as remote:
+                remote.return_value.stdout = "pve-manager/9\n" + changed
+                with self.assertRaisesRegex(RuntimeError, "inventory"):
+                    lab.build(60)
+            remote.assert_called_once()
+            self.assertIn("dpkg-query", remote.call_args.args[1])
+            self.assertFalse((home / "base/build.json").exists())
+
     def test_unsealed_legacy_base_is_reused_with_a_warning(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = pathlib.Path(temporary)
@@ -279,11 +313,12 @@ class SealTests(unittest.TestCase):
             process = mock.Mock(returncode=None)
             yield process
             calls.append("shutdown")
+            (directory / "root.qcow2").write_bytes(b"sealed")
             process.returncode = 0
 
         def remote(directory, command, **options):
             calls.append(command)
-            return mock.Mock(returncode=0, stdout="pve-manager/9\n", stderr="")
+            return mock.Mock(returncode=0, stdout="pve-manager/9\n" + lab.package_lock(), stderr="")
 
         with tempfile.TemporaryDirectory() as temporary:
             home = pathlib.Path(temporary)
@@ -297,6 +332,7 @@ class SealTests(unittest.TestCase):
         self.assertEqual(calls, [("boot", emulation), "pveversion --verbose; dpkg-query -W", "bash -s", "shutdown"])
         self.assertEqual(info["emulation"], emulation)
         self.assertEqual(info["seal_sha256"], lab.seal_digest())
+        self.assertEqual(info["root_sha256"], hashlib.sha256(b"sealed").hexdigest())
 
 if __name__ == "__main__":
     unittest.main()
