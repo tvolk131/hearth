@@ -282,6 +282,7 @@ done
 test "$(systemctl is-enabled hearth-backup.timer)" = disabled
 test "$(systemctl is-active hearth-backup.timer)" = inactive
 test "$(stat -c %U:%G:%a {SOCKET})" = root:hearth:660
+test "$(stat -c %U:%G:%a /etc/hearth/identity.json)" = root:root:600
 test "$(stat -c %U:%G:%a /var/lib/hearth/controller)" = hearth:hearth:700
 test "$(stat -c %U:%G:%a /var/lib/hearth/helper)" = root:root:700
 """)
@@ -373,7 +374,8 @@ test "$(stat -c %U:%G:%a /var/lib/hearth/helper)" = root:root:700
                 "expected exact settled host and controller VM inventory")
         files = self.remote("set -e; cd /var/lib/hearth; stat -c '%i %n' controller/state.redb "
                             "helper/host-journal.redb; sha256sum controller/initialized helper/initialized "
-                            "controller/config.json controller/identity.key; zfs list -Hr -o name,guid labpool").stdout
+                            "controller/config.json controller/identity.key /etc/hearth/identity.json; "
+                            "zfs list -Hr -o name,guid labpool").stdout
         return {"devices": view["devices"], "users": view["users"], "operations": view["operations"],
                 "vms": view["vms"], "helper": proof, "files": files}
 

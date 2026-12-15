@@ -134,15 +134,27 @@ def private(path, uid=0, directory=False):
     return st
 
 
-def read_json(path, uid=0):
+def read_private(path, uid, limit):
     before = private(path, uid)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         metadata = os.fstat(f.fileno())
         require(os.path.samestat(before, metadata) and stat.S_ISREG(metadata.st_mode)
                 and metadata.st_uid == uid and metadata.st_nlink == 1
-                and not metadata.st_mode & 0o077 and metadata.st_size <= 65536,
-                f"invalid JSON source {path}")
-        return decode(f.read(65537))
+                and not metadata.st_mode & 0o077 and metadata.st_size <= limit,
+                f"invalid private file {path}")
+        data = f.read(limit + 1)
+        require(len(data) == metadata.st_size, f"private file changed while reading {path}")
+        return data
+
+
+def read_json(path, uid=0):
+    return decode(read_private(path, uid, 65536))
+
+
+def identity_pin(controller, uid, server):
+    key = read_private(controller / "identity.key", uid, 32)
+    require(len(key) == 32, "invalid controller identity length")
+    return {"server_id": server, "key_sha256": hashlib.sha256(key).hexdigest()}
 
 
 def digest(path):
@@ -652,6 +664,9 @@ def initialize(config, plan, release, uid, gid):
         # A successful transient unit can be unloaded immediately after stop.
         run("systemctl", "stop", INIT)
     require({p.name for p in controller.iterdir()} == set(CONTROLLER), "unexpected init files")
+    # Bind the public ID derived by the CLI to the exact root-owned key before
+    # the controller gains write access. Keep this pin out of status/receipts.
+    new_file(ETC / "identity.json", identity_pin(controller, 0, server))
     for name in CONTROLLER:
         private(controller / name)
         os.chown(controller / name, uid, gid, follow_symlinks=False)
@@ -767,9 +782,10 @@ def installed():
     require(cfg == {"schema": 1, "host_socket": str(SOCKET), "network": pins["network"],
                     "port": pins["port"], "binding": controller_binding(config)},
             "controller configuration drift")
-    public = decode(run(release / "hearth", "identity", "show", "--path", controller / "identity.key",
-                        user=(uid, gid)))
-    require(public["endpoint_id"] == pins["server_id"], "server identity changed")
+    # ExecStartPre/Post run inside the hardened helper service. They cannot
+    # switch to the controller UID to launch another copy of the identity CLI.
+    require(read_json(ETC / "identity.json") == identity_pin(controller, uid, pins["server_id"]),
+            "server identity changed")
     seal = host_checks(config, discover(), False, network=pins["network"],
                        lab_maintenance_only=pins["lab_maintenance_only"])
     require(seal == plan["lab_base_id_sha256"], "lab seal changed")

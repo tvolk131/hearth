@@ -130,8 +130,12 @@ It creates exactly `POOL/pve-dev-managed-ENVIRONMENT` with mountpoint
 GUID and properties into root-only `/etc/hearth/managed.json`.
 
 A temporary managed helper attests the binding. Root runs `hearthd init`
-once because that command reads the root-only policy. Only the freshly
-initialized controller files and directory pass to the unprivileged user.
+once because that command reads the root-only policy. Before transferring
+the controller directory to the unprivileged account, the installer records
+the CLI-derived server ID and a fingerprint of its key in root-only
+`/etc/hearth/identity.json`. Startup and maintenance verify both against
+that original record. A missing or changed record blocks startup. Preserve
+it for investigation if a check fails.
 The permanent root helper exposes a group-restricted 0660 Unix socket.
 It verifies each peer's UID against root and the dedicated `hearth` account
 selected by `--controller-user hearth`.

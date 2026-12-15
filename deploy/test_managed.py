@@ -240,6 +240,7 @@ class FakeHost(unittest.TestCase):
         self.neighbors = []
         self.verify_ok = True
         self.server = "d" * 64
+        self.key_bytes = b"disposable test key".ljust(32, b"!")
         self.uid, self.gid = 994, 990
         self.processes = {}
         self.receipts = {}
@@ -259,8 +260,8 @@ class FakeHost(unittest.TestCase):
         real_private = m.private
         self.mock("private", side_effect=lambda p, uid=0, directory=False:
                   real_private(p, os.getuid(), directory))
-        real_read = m.read_json
-        self.mock("read_json", side_effect=lambda p, uid=0: real_read(p, os.getuid()))
+        real_read = m.read_private
+        self.mock("read_private", side_effect=lambda p, uid, limit: real_read(p, os.getuid(), limit))
         ownership = patch.object(m.os, "chown")
         self.addCleanup(ownership.stop)
         ownership.start()
@@ -370,6 +371,11 @@ class FakeHost(unittest.TestCase):
                 controller = m.STATE / "controller"
                 m.mkdir(controller)
                 for entry in m.CONTROLLER:
+                    if entry == "identity.key":
+                        key = controller / entry
+                        key.write_bytes(self.key_bytes)
+                        key.chmod(0o600)
+                        continue
                     m.new_file(controller / entry, {"binding": binding, "host_socket": str(m.SOCKET),
                                                     "schema": 1, "network": self.spec["network"],
                                                     "port": self.spec["port"]})
@@ -573,10 +579,11 @@ class FakeHost(unittest.TestCase):
 
     def test_drift_and_quarantine(self):
         self.install()
-        self.server = "e" * 64
+        key = m.STATE / "controller/identity.key"
+        key.write_bytes(b"x" * 32)
         with self.assertRaisesRegex(m.Refused, "server identity"):
             m.installed()
-        self.server = "d" * 64
+        key.write_bytes(self.key_bytes)
         marker = m.STATE / "helper" / "restore-review-required"
         marker.symlink_to("missing")
         with self.assertRaisesRegex(m.Refused, "restore-review-required"):
@@ -584,6 +591,47 @@ class FakeHost(unittest.TestCase):
         marker.unlink()
         (m.SYSTEM / m.DAEMON).write_text("changed")
         with self.assertRaisesRegex(m.Refused, "unit or operator"):
+            m.installed()
+
+    def test_service_startup_verifies_the_bootstrap_key_without_switching_user(self):
+        self.install()
+        self.assertEqual(sum(call[:2] == ("hearth", "identity") for call in self.calls), 1)
+        m.run.reset_mock()
+        for args in (["check"], ["check", "--helper-ready"]):
+            self.assertTrue(m.operate(m.arguments(args))["checked"])
+        self.assertTrue(all(call.kwargs.get("user") is None for call in m.run.call_args_list))
+        self.assertFalse(any(Path(call.args[0]).name == "hearth" for call in m.run.call_args_list))
+        self.assertNotIn("key_sha256", json.dumps(m.operate(m.arguments(["status"]))))
+        pin = m.ETC / "identity.json"
+        self.assertEqual(stat.S_IMODE(pin.stat().st_mode), 0o600)
+        self.assertEqual(m.read_json(pin), {"server_id": self.server,
+                                            "key_sha256": m.hashlib.sha256(self.key_bytes).hexdigest()})
+        pin.write_bytes(m.encoded(dict(m.read_json(pin), server_id="e" * 64)))
+        with self.assertRaisesRegex(m.Refused, "server identity"):
+            m.operate(m.arguments(["check"]))
+        pin.unlink()
+        with self.assertRaises(FileNotFoundError):
+            m.operate(m.arguments(["check"]))
+
+    def test_controller_identity_must_remain_a_private_single_link_32_byte_file(self):
+        self.install()
+        key = m.STATE / "controller/identity.key"
+        for count in (0, 31, 33):
+            key.write_bytes(b"x" * count)
+            with self.subTest(count=count), self.assertRaises(m.Refused):
+                m.installed()
+        key.write_bytes(self.key_bytes)
+        key.chmod(0o644)
+        with self.assertRaises(m.Refused):
+            m.installed()
+        key.chmod(0o600)
+        other = self.root / "linked-key"
+        os.link(key, other)
+        with self.assertRaises(m.Refused):
+            m.installed()
+        key.unlink()
+        key.symlink_to(other)
+        with self.assertRaises(m.Refused):
             m.installed()
 
     def test_unreviewed_controller_image_list_is_refused_before_stopping(self):
