@@ -9,6 +9,10 @@ on:
     - cron: '17 7 * * *'
   workflow_dispatch:
     inputs:
+      probe_only:
+        description: Only probe nested KVM inside disposable Proxmox
+        type: boolean
+        default: false
       managed_lab:
         description: Run the managed backend with KVM inside the disposable PVE guest
         type: boolean
@@ -25,7 +29,7 @@ concurrency:
 
 jobs:
   rust-and-recovery:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !inputs.probe_only
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -41,7 +45,7 @@ jobs:
         run: nix develop ./nix#checks --command python3 scripts/test-maintenance-local.py
 
   swift-client:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !inputs.probe_only
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -103,12 +107,13 @@ jobs:
         # scripts, the seed/boot/build code, and the pinned QEMU/xorriso
         # toolchain. Apt repositories are rolling, so the ISO week bounds how
         # stale the cached Proxmox packages can get.
+        if: inputs.probe_only != true
         run: echo "key=proxmox-base-v1-${{ runner.os }}-$(date -u +%G-W%V)-${{ hashFiles('lab/inputs.json', 'lab/bootstrap.sh', 'lab/seal.sh', 'lab/lab.py', 'nix/flake.nix', 'nix/flake.lock') }}" >> "$GITHUB_OUTPUT"
       - name: Restore sealed base image
         id: base-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ steps.base-key.outputs.key }}
+          key: ${{ steps.base-key.outputs.key || 'proxmox-base-v1-Linux-2026-W51-f24c22a0fd4044f2e7cfe9782fa1ba8634089c1cddfd5abf939b5f2f3b8be58a' }}
           # Only the sealed disk, its stamp/package list and the pinned Debian
           # image it is backed by (by absolute path, which is stable on hosted
           # runners). Never the seed ISO or user-data (private host key),
@@ -126,7 +131,7 @@ jobs:
         if: steps.base-cache.outputs.cache-hit != 'true'
         run: python3 -c 'import json, sys; sys.exit("base is not sealed" if "seal_sha256" not in json.load(open(".lab/base/build.json")) else 0)'
       - name: Save sealed base image
-        if: steps.base-cache.outputs.cache-hit != 'true'
+        if: inputs.probe_only != true && steps.base-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.base-key.outputs.key }}
@@ -135,19 +140,24 @@ jobs:
             .lab/base/root.qcow2
             .lab/base/build.json
             .lab/base/packages.txt
+      - name: Test nested KVM inside Proxmox
+        run: nix develop ./nix --command python3 lab/probe_kvm.py
       - name: Install portable Linux Rust target on the disposable runner
+        if: inputs.probe_only != true
         run: rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-linux-musl
       - name: Build static Linux controller and helper
+        if: inputs.probe_only != true
         run: nix develop ./nix --command bash scripts/build-lab-binaries.sh
       - name: Authenticated controller and bootable guests against real Proxmox
         timeout-minutes: 50
+        if: inputs.probe_only != true
         run: nix develop ./nix --command python3 lab/lab.py guest-test --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 1800
       - name: Managed members, guest access, isolation and reclamation
-        if: github.event_name == 'workflow_dispatch' && inputs.managed_lab
+        if: github.event_name == 'workflow_dispatch' && !inputs.probe_only && inputs.managed_lab
         timeout-minutes: 50
         run: nix develop ./nix --command python3 lab/lab.py managed-test --accel kvm --linux-bin-dir target/x86_64-unknown-linux-musl/release --timeout 1800
       - name: Assemble managed host candidate
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.probe_only
         run: |
           python3 scripts/package-release.py linux
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
@@ -163,7 +173,7 @@ jobs:
           python3 scripts/test-control-local.py --bin-dir "$release/bin" --quota --user-deletion
           python3 scripts/test-maintenance-local.py --bin-dir "$release/bin"
       - name: Save host candidate
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.probe_only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: hearth-linux
@@ -178,6 +188,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
           path: |
+            .lab/nested-kvm.json
             .lab/run-*/evidence/
             .lab/base/build.json
             .lab/base/packages.txt
