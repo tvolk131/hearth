@@ -326,10 +326,14 @@ def standalone(value):
     return True
 
 
-def check_image(path, image, cached=False):
+def check_image_file(path, cached):
     st = trusted(path)
     require(0 < st.st_size <= 1024 * MIB and (not cached or not st.st_mode & 0o222),
             "invalid image size or writable cache")
+
+
+def check_image(path, image, cached=False):
+    check_image_file(path, cached)
     require(digest(path) == image["image_sha256"], "guest image checksum mismatch")
     info = decode(run("qemu-img", "info", "-f", "qcow2", "--output=json", path))
     require(info["format"] == "qcow2" and standalone(info), "standalone clean qcow2 required")
@@ -412,17 +416,28 @@ def host_checks(config, facts, fresh, *, network, lab_maintenance_only):
     return seal
 
 
+def storage_command(line):
+    # ps reports comm, argv[0], and any remaining arguments. PVE scripts
+    # may appear as either "qm /usr/bin/perl /usr/sbin/qm" or "perl ...".
+    names = {"pvesh", "pvesm", "qm", "qmrestore", "vzdump", "qemu-img",
+             "zfs", "zpool", "zstream", "dd"}
+    fields = line.split()
+    if any(Path(word).name in names for word in fields[:2]):
+        return True
+    if len(fields) >= 3 and re.fullmatch(r"perl|python[0-9.]*|(?:ba|da)?sh", Path(fields[1]).name):
+        script = next((word for word in fields[2:] if not word.startswith("-")), "")
+        return Path(script).name in names
+    return False
+
+
 def quiescent(node):
     tasks = pve(f"/nodes/{node}/tasks", "--source", "active", "--limit", "1")
     require(isinstance(tasks, list), "unknown Proxmox task state")
     if tasks:
         raise Busy("active Proxmox tasks")
-    # Include interpreter-launched PVE programs whose comm may be perl.
     commands = run("ps", "-eo", "comm=,args=")
     require(commands, "empty process list")
-    if re.search(
-        r"(?:^|[\s/])(?:pvesh|pvesm|qm|qmrestore|vzdump|qemu-img|zfs|zpool|zstream|dd)(?:\s|$)",
-        commands):
+    if any(storage_command(line) for line in commands.splitlines()):
         raise Busy("possible external storage or VM command still running")
 
 
@@ -765,7 +780,7 @@ def controller_binding(config):
             "guest_images": [image["image_sha256"] for image in binding["images"]]}
 
 
-def installed(*, resume_claim=None):
+def installed(*, resume_claim=None, helper_post_start=False):
     trusted(ETC, directory=True)
     private(ETC, directory=True)
     pins = read_json(ETC / "installed.json")
@@ -811,7 +826,12 @@ def installed(*, resume_claim=None):
     require(seal == plan["lab_base_id_sha256"], "lab seal changed")
     require(root_properties(config) == binding["scope"]["root_guid"], "ZFS root GUID changed")
     for image in binding["images"]:
-        check_image(Path(image["path"]), image, cached=True)
+        # ExecStartPre already hashed and inspected the entire pinned qcow2.
+        # ExecStartPost rechecks file trust and waits for the bound helper.
+        if helper_post_start:
+            check_image_file(Path(image["path"]), cached=True)
+        else:
+            check_image(Path(image["path"]), image, cached=True)
     return pins, config, release
 
 
@@ -1078,7 +1098,8 @@ def operate(args):
     if args.action == "resume":
         resume_claim = read_json(ETC / "maintenance")
         require(isinstance(resume_claim, dict), "invalid maintenance gate")
-    pins, config, release = installed(resume_claim=resume_claim)
+    pins, config, release = installed(resume_claim=resume_claim,
+                                      helper_post_start=args.action == "check" and args.helper_ready)
     if args.action == "check":
         if args.helper_ready:
             helper_ready(release, config, pins["gid"])
@@ -1146,7 +1167,7 @@ def arguments(argv):
         commands.add_parser(name, allow_abbrev=False)
     check = commands.add_parser("check", allow_abbrev=False)
     check.add_argument("--helper-ready", action="store_true",
-                       help="also wait for the managed helper socket and verify its binding")
+                       help="post-start socket and binding check after a full image preflight")
     install_cmd = commands.add_parser("install", help="review a fresh installation by default",
                                       allow_abbrev=False)
     install_cmd.add_argument("--spec", type=Path, required=True)

@@ -602,8 +602,16 @@ class FakeHost(unittest.TestCase):
         self.install()
         self.assertEqual(sum(call[:2] == ("hearth", "identity") for call in self.calls), 1)
         m.run.reset_mock()
-        for args in (["check"], ["check", "--helper-ready"]):
-            self.assertTrue(m.operate(m.arguments(args))["checked"])
+        with patch.object(m, "check_image", wraps=m.check_image) as verify_image:
+            self.assertTrue(m.operate(m.arguments(["check"]))["checked"])
+            verify_image.assert_called_once()
+            self.assertTrue(m.operate(m.arguments(["check", "--helper-ready"]))["checked"])
+            verify_image.assert_called_once()
+            image = verify_image.call_args.args[0]
+            image.chmod(0o600)
+            with self.assertRaisesRegex(m.Refused, "writable cache"):
+                m.operate(m.arguments(["check", "--helper-ready"]))
+            image.chmod(0o400)
         self.assertTrue(all(call.kwargs.get("user") is None for call in m.run.call_args_list))
         self.assertFalse(any(Path(call.args[0]).name == "hearth" for call in m.run.call_args_list))
         self.assertNotIn("key_sha256", json.dumps(m.operate(m.arguments(["status"]))))
@@ -683,6 +691,16 @@ class FakeHost(unittest.TestCase):
         self.assertEqual(set(self.processes), {m.HOST, m.DAEMON})
         self.assertIn(("systemctl", "enable", m.HOST, m.DAEMON), self.calls)
         self.assertIn(("systemctl", "enable", "--now", m.TIMER), self.calls)
+
+    def test_quiescence_recognizes_tools_and_scripts_but_ignores_unrelated_arguments(self):
+        self.procs = "init /sbin/init\nvim vim /tmp/dd\nman man zfs\npython3 python3 watch.py qm"
+        m.quiescent("pve1")
+        for command in ("qm qm status 9201", "perl /usr/bin/perl -w /usr/sbin/qm start 9201",
+                        "perl /usr/sbin/qmrestore backup 9202", "copy /bin/dd if=boot",
+                        "zfs /usr/sbin/zfs snapshot tank@daily", "sh /bin/sh -e /sbin/vzdump"):
+            self.procs = "init /sbin/init\n" + command
+            with self.subTest(command=command), self.assertRaises(m.Busy):
+                m.quiescent("pve1")
 
     def test_busy_host_refuses_before_stop(self):
         self.install()

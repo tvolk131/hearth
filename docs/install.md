@@ -129,6 +129,11 @@ It creates exactly `POOL/pve-dev-managed-ENVIRONMENT` with mountpoint
 `none`, a managed marker and the approved space grant. It reads back the
 GUID and properties into root-only `/etc/hearth/managed.json`.
 
+The helper's pre-start `check` verifies the image digest and qcow2 metadata.
+The post-start `check --helper-ready` rechecks the trusted file path, size
+and permissions and waits for the bound socket. Use plain `check` to repeat
+the full preflight.
+
 A temporary managed helper attests the binding. Root runs `hearthd init`
 once because that command reads the root-only policy. Before transferring
 the controller directory to the unprivileged account, the installer records
@@ -279,7 +284,7 @@ read -r UPGRADE_PLAN
 /usr/bin/python3 -I "$OP" status
 ```
 
-Each switch requires a healthy running pair, a fresh verified backup and
+An online switch requires a healthy running pair, a fresh verified backup and
 successful verification by the candidate's `hearth-ops`. The operator
 switches a root-owned symlink to a new release directory named by its digest.
 Repeat the authenticated dashboard and lifecycle checks. A successful bundle
