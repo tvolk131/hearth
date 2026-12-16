@@ -4,6 +4,14 @@ pub const ALPN: &[u8] = b"pve-dev/control/1";
 pub const MAX_REQUEST: usize = 65536;
 pub const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 
+/// Use a single canonical key for enrollment, invitation and revocation.
+pub fn device_endpoint(value: &str) -> Result<iroh::EndpointId, &'static str> {
+    value
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|_| "invalid device endpoint identity")
+}
+
 pub fn valid_image_digest(value: &str) -> bool {
     value.len() == 64
         && value

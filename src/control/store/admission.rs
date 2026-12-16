@@ -355,9 +355,8 @@ pub(super) fn apply(
             label,
         } => {
             admin(&actor)?;
-            let endpoint_id = endpoint_id
-                .parse::<iroh::EndpointId>()
-                .map_err(|_| failure("invalid", "invalid device endpoint identity"))?
+            let endpoint_id = device_endpoint(&endpoint_id)
+                .map_err(|message| failure("invalid", message))?
                 .to_string();
             if !catalog
                 .users
@@ -390,6 +389,9 @@ pub(super) fn apply(
         }
         Request::RevokeDevice { endpoint_id } => {
             admin(&actor)?;
+            let endpoint_id = device_endpoint(&endpoint_id)
+                .map_err(|message| failure("invalid", message))?
+                .to_string();
             let target = catalog
                 .devices
                 .get(&endpoint_id)

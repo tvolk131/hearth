@@ -40,7 +40,9 @@ hearth --profile home whoami
 hearth --profile home dashboard
 ```
 
-The CLI rejects a different device or server locally. It then authenticates with the pinned controller and checks the environment and user assignment with `whoami`. A revoked key, altered username, unreachable server or rejected connection prevents profile creation. An invitation cannot grant access by itself. A device with a revoked key needs a fresh identity and enrollment.
+For a direct connection, the administrator can add `--direct-address 192.0.2.10:4433` to `invite` to put a recipient-specific address in the invitation while keeping the administrator's own route. The recipient can also pass `--direct-address IP:PORT` to `join` to replace the supplied addresses for verification and the saved profile. Confirm the address with the administrator first. Neither option changes the server ID, environment, network mode or device binding.
+
+The CLI checks the device and server IDs, the profile name or parent directory and whether the destination exists before connecting. It then authenticates with the pinned controller and checks the environment and user assignment with `whoami`. A revoked key, altered username, unreachable server or rejected connection prevents profile creation. An invitation cannot grant access by itself. A device with a revoked key needs a fresh identity and enrollment.
 
 ## Profiles
 
@@ -88,7 +90,9 @@ hearth --profile home vm start --vm-id "$VM_ID" --wait
 hearth --profile home dashboard
 ```
 
-Find the matching VM under **Guest access**. Use its login and address with your SSH client, verifying the host key separately. A guest may still be booting when Start verifies. The pinned address must be reachable from your network. The private SSH key stays with your SSH client.
+On managed controllers, both `vm list` and `dashboard` request live power states from the bound helper. They keep the catalog state for VMs with unfinished work. An unavailable helper can prevent either read.
+
+Find the matching VM under **Guest access** on the dashboard. Use its login and address with your SSH client, verifying the host key separately. A guest may still be booting when Start verifies. The pinned address must be reachable from your network. The private SSH key stays with your SSH client.
 
 For a graceful restart, run `hearth --profile home vm shutdown --vm-id "$VM_ID" --wait` and check the result before starting it again. See [managed operations](persistent-management.md) for storage accounting, single-use VM IDs and deletion.
 
@@ -100,7 +104,7 @@ hearth operations --limit 20
 hearth operations wait --operation-id "$OPERATION_ID"
 ```
 
-Commands that queue operations generate a fresh random request ID unless you provide `--request-id`. Migration planning and renewal also accept these IDs. The CLI prints `request_id: ID` on stderr **before sending**. For automation, consider recording an explicit ID before invoking the command. Use 1–96 ASCII letters, digits, hyphens or underscores.
+Commands that queue operations generate a fresh random request ID unless you provide `--request-id`. Migration planning and renewal also accept these IDs. After validating the selected profile, key and any expected IDs, the CLI prints `request_id: ID` on stderr **before sending**. For automation, consider recording an explicit ID before invoking the command. Use 1–96 ASCII letters, digits, hyphens or underscores.
 
 If the connection drops or the outcome is unclear, retry with the same profile, ID and identical arguments and file contents. For example, if the first command above printed `request_id: cli-0123456789abcdef0123456789abcdef`, retry it with that exact ID.
 
@@ -130,7 +134,9 @@ Terminal output defaults to human-readable summaries. Piped and redirected stdou
 
 Controller commands return a JSON envelope with `ok` and either `result` or `error`. Progress and retry IDs go to stderr. `--wait` emits a single final envelope. An operation that failed or blocked can still have `ok: true` because the status query succeeded. Check the command exit status and `result.status`.
 
-Local identity and profile commands and successful `invite` and `join` return plain JSON values. `profile-info` always returns only `server_id`, `environment` and `device_id`. `rpc` always accepts one typed JSON request on stdin and returns the controller's JSON envelope. Both stay machine-readable even with `--human`. Raw `rpc` callers supply their own request IDs, confirmations and retry policy.
+In JSON mode, `invite` and `join` print a plain receipt object on success. A controller refusal prints an envelope such as `{"ok":false,"error":{"code":"forbidden","message":"access denied"}}` and exits with status 2. Local validation, file and transport errors go to stderr and exit with status 1. Check the exit status before parsing stdout.
+
+Local identity and profile commands return plain JSON values. `profile-info` always returns only `server_id`, `environment` and `device_id`. `rpc` always accepts one typed JSON request on stdin and returns the controller's JSON envelope. Both stay machine-readable even with `--human`. Raw `rpc` callers supply their own request IDs, confirmations and retry policy.
 
 | Exit | Meaning |
 | --- | --- |

@@ -94,7 +94,7 @@ fn help_completion_and_mutation_guards_are_local() {
         "--request-id",
     );
     let before_connect = call(&["--profile", "./missing.json", "vm", "start", "--vm-id", "1"]);
-    assert!(before_connect.stderr.starts_with(b"request_id: cli-"));
+    assert!(!String::from_utf8_lossy(&before_connect.stderr).contains("request_id:"));
     fails(before_connect, "missing.json");
     assert!(!call(&["--human", "--json", "profiles"]).status.success());
     assert!(
@@ -185,6 +185,19 @@ struct Lab {
 
 impl Lab {
     async fn start() -> Self {
+        Self::with_binding(Binding {
+            environment: ENVIRONMENT.into(),
+            backend: "simulated".into(),
+            disk_capacity_mib: 2048,
+            min_memory_capacity_mib: 1024,
+            guest_images: vec![],
+            physical_trial: None,
+            managed: None,
+        })
+        .await
+    }
+
+    async fn with_binding(binding: Binding) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let endpoint = transport::endpoint(SecretKey::generate(), Network::Loopback, 0, true)
             .await
@@ -210,32 +223,9 @@ impl Lab {
             serde_json::to_vec(&profile).unwrap(),
         )
         .unwrap();
-        let store = Arc::new(
-            Store::create(
-                &directory.path().join("store.redb"),
-                Binding {
-                    environment: ENVIRONMENT.into(),
-                    backend: "simulated".into(),
-                    disk_capacity_mib: 2048,
-                    min_memory_capacity_mib: 1024,
-                    guest_images: vec![],
-                    physical_trial: None,
-                    managed: None,
-                },
-                &admin,
-            )
-            .unwrap(),
-        );
-        for record in store.pending().unwrap() {
-            store
-                .progress(
-                    &record.public.operation_id,
-                    OperationStatus::Verified,
-                    "ready",
-                    None,
-                )
-                .unwrap();
-        }
+        let store =
+            Arc::new(Store::create(&directory.path().join("store.redb"), binding, &admin).unwrap());
+        Self::settle(&store);
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(transport::serve(endpoint, store.clone(), async {
             let _ = stopped.await;
@@ -247,6 +237,19 @@ impl Lab {
             server,
             stop,
             task,
+        }
+    }
+
+    fn settle(store: &Store) {
+        for record in store.pending().unwrap() {
+            store
+                .progress(
+                    &record.public.operation_id,
+                    OperationStatus::Verified,
+                    "ready",
+                    None,
+                )
+                .unwrap();
         }
     }
 
@@ -262,6 +265,114 @@ impl Lab {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_member_uses_the_catalog_and_sees_their_guest_login() {
+    use hearth::control::managed::ManagedConfig;
+    let mut config: ManagedConfig =
+        serde_json::from_str(include_str!("fixtures/managed-config.json")).unwrap();
+    config.binding.admin_only_mutations = false;
+    config.binding.imported_vms.clear();
+    let image = config.binding.images[0].clone();
+    let lab = Lab::with_binding(Binding {
+        environment: config.environment,
+        backend: "managed".into(),
+        disk_capacity_mib: config.binding.scope.capacity_mib,
+        min_memory_capacity_mib: config.binding.scope.min_memory_capacity_mib,
+        guest_images: vec![image.image_sha256.clone()],
+        physical_trial: None,
+        managed: Some(config.binding),
+    })
+    .await;
+    let account = json_output(&lab.run(&[
+        "create-user",
+        "--user-id",
+        "frank",
+        "--budget-mib",
+        "8192",
+        "--min-memory-budget-mib",
+        "512",
+        "--max-cores",
+        "2",
+        "--max-vms",
+        "1",
+    ]));
+    assert_eq!(account["ok"], true, "{account}");
+    Lab::settle(&lab.store);
+    let key = json_output(&lab.run(&["identity", "new", "--path", "frank.key"]));
+    json_output(&lab.run(&[
+        "invite",
+        "--user-id",
+        "frank",
+        "--endpoint-id",
+        key["endpoint_id"].as_str().unwrap(),
+        "--label",
+        "laptop",
+        "--output",
+        "invite.json",
+    ]));
+    json_output(&lab.run(&[
+        "join",
+        "--identity",
+        "frank.key",
+        "--expected-server",
+        &lab.server.endpoint.id.to_string(),
+        "--invitation",
+        "invite.json",
+        "--name",
+        "frank",
+    ]));
+    let member = |args: &[&str]| lab.run(&[&["--profile", "frank"][..], args].concat());
+    let table = success(&member(&["--human", "image-catalog"]));
+    for text in [
+        "MIN MiB",
+        "SHA-256",
+        &image.label,
+        &image.os_version,
+        &image.default_user,
+        &image.image_sha256,
+    ] {
+        assert!(table.contains(text), "{table}");
+    }
+    fs::write(
+        lab.directory.path().join("ssh.pub"),
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGT3dRd3uA9zT/qLn2AsdPk+8AtrOaE1abxprqSEusfe",
+    )
+    .unwrap();
+    let created = json_output(&member(&[
+        "vm",
+        "create",
+        "--name",
+        "member-vm",
+        "--disk-mib",
+        "4096",
+        "--memory-mib",
+        "1024",
+        "--min-memory-mib",
+        "512",
+        "--cores",
+        "1",
+        "--guest-image-sha256",
+        &image.image_sha256,
+        "--ssh-public-key-file",
+        "ssh.pub",
+    ]));
+    assert_eq!(created["result"]["vm_id"], 9201, "{created}");
+    Lab::settle(&lab.store);
+    let dashboard = success(&member(&["--human", "dashboard"]));
+    for text in [
+        "GUEST ACCESS",
+        "ADDRESS",
+        "LOGIN",
+        "10.0.0.201",
+        "ubuntu",
+        "member-vm",
+    ] {
+        assert!(dashboard.contains(text), "{dashboard}");
+    }
+    assert_eq!(member(&["devices"]).status.code(), Some(2));
+    lab.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -377,8 +488,79 @@ async fn invitations_bind_only_a_verified_user_server_and_device() {
         info,
         json!({"device_id":id,"environment":ENVIRONMENT,"server_id":pin})
     );
-    let revoked = lab.run(&["revoke-device", "--endpoint-id", &id, "--confirm-revoke"]);
+    // Enrollment still uses the administrator's route. A recipient may need
+    // a different direct route when joining from a second network.
+    let routed = lab.run(&[
+        "invite",
+        "--user-id",
+        "erin",
+        "--endpoint-id",
+        &id.to_uppercase(),
+        "--label=",
+        "--output",
+        "routed.json",
+        "--direct-address",
+        "192.0.2.1:7777",
+    ]);
+    success(&routed);
+    let routed: Value =
+        serde_json::from_slice(&fs::read(dir.join("routed.json")).unwrap()).unwrap();
+    let descriptor: Descriptor = serde_json::from_value(routed["server"].clone()).unwrap();
+    assert_eq!(descriptor.endpoint.id, lab.server.endpoint.id);
+    assert_eq!(
+        descriptor.endpoint.ip_addrs().next().unwrap().to_string(),
+        "192.0.2.1:7777"
+    );
+    let address = lab.server.endpoint.ip_addrs().next().unwrap().to_string();
+    let route_join = |option, value| {
+        lab.run(&[
+            "join",
+            "--identity",
+            "device.key",
+            "--invitation",
+            "routed.json",
+            "--direct-address",
+            &address,
+            "--expected-server",
+            &pin,
+            option,
+            value,
+        ])
+    };
+    success(&route_join("--output", "routed-profile.json"));
+    let profile: Profile =
+        serde_json::from_slice(&fs::read(dir.join("routed-profile.json")).unwrap()).unwrap();
+    assert_eq!(
+        profile
+            .server
+            .endpoint
+            .ip_addrs()
+            .next()
+            .unwrap()
+            .to_string(),
+        address
+    );
+    let revoked = lab.run(&[
+        "revoke-device",
+        "--endpoint-id",
+        &id.to_uppercase(),
+        "--confirm-revoke",
+    ]);
     assert_eq!(json_output(&revoked)["result"]["updated"], true);
+    // Destination errors win over the controller's rejection of the revoked device.
+    fails(route_join("--output", "new.json"), "create new profile");
+    fails(
+        route_join("--output", "absent/path.json"),
+        "profile directory",
+    );
+    fails(route_join("--name", "../invalid"), "profile names");
+    let rejected = route_join("--output", "after-revocation.json");
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rejected.stdout).unwrap()["error"]["code"],
+        "forbidden"
+    );
+    assert!(!dir.join("after-revocation.json").exists());
     let retry = invite("retry.json");
     assert_eq!(retry.status.code(), Some(2));
     assert!(!dir.join("retry.json").exists());

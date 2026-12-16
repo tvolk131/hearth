@@ -510,7 +510,7 @@ async fn real_iroh_transport_authenticates_devices_and_pins_environment() {
             &admin,
             Request::EnrollDevice {
                 user_id: "frank".into(),
-                endpoint_id: enrolled_peer.clone(),
+                endpoint_id: enrolled_peer.to_uppercase(),
                 label: "wire test".into(),
             },
         )
@@ -542,7 +542,7 @@ async fn real_iroh_transport_authenticates_devices_and_pins_environment() {
         .handle(
             &admin,
             Request::RevokeDevice {
-                endpoint_id: enrolled_peer,
+                endpoint_id: enrolled_peer.to_uppercase(),
             },
         )
         .unwrap();

@@ -12,7 +12,10 @@ use hearth::control::{
         AbortReceipt, AdminRequest as MigrationRequest, Grant, MAX_GRANT_SECONDS,
         Role as MigrationRole, Signed,
     },
-    protocol::{Guest, MAX_REQUEST, MAX_RESPONSE, Request, ResourcePolicy, Response, VmAction},
+    protocol::{
+        Guest, MAX_REQUEST, MAX_RESPONSE, Request, ResourcePolicy, Response, VmAction,
+        device_endpoint,
+    },
     transport::{self, ClientSession, Descriptor, ProfileBinding},
     vm_change::{EnrollmentPlan, OperationInspection, RecoveryKind},
 };
@@ -147,7 +150,7 @@ enum Commands {
         #[arg(long)]
         user_id: String,
         /// Public ID from the recipient's identity new or identity show.
-        #[arg(long)]
+        #[arg(long, value_parser = device_endpoint)]
         endpoint_id: iroh::EndpointId,
         /// Device description for the administrator's devices list.
         #[arg(long)]
@@ -155,6 +158,9 @@ enum Commands {
         /// Create a new invitation file containing only public information.
         #[arg(long)]
         output: PathBuf,
+        /// Use this IP and port in the recipient's invitation only.
+        #[arg(long)]
+        direct_address: Option<SocketAddr>,
     },
     /// Check an invitation against a trusted server and the local device, then save a profile.
     Join {
@@ -164,6 +170,9 @@ enum Commands {
         /// Invitation file received from your administrator.
         #[arg(long)]
         invitation: PathBuf,
+        /// Connect to this IP and port and use them in the saved profile.
+        #[arg(long)]
+        direct_address: Option<SocketAddr>,
         /// Full server endpoint ID verified through a separate trusted channel.
         #[arg(long)]
         expected_server: String,
@@ -862,7 +871,11 @@ fn controller_request(command: Commands) -> Result<Request> {
                 confirm_revoke,
                 "permanent device revocation requires --confirm-revoke; no request was sent"
             );
-            Request::RevokeDevice { endpoint_id }
+            Request::RevokeDevice {
+                endpoint_id: device_endpoint(&endpoint_id)
+                    .map_err(anyhow::Error::msg)?
+                    .to_string(),
+            }
         }
         Commands::Audit { limit, cursor, .. } => Request::ListAudit { cursor, limit },
         Commands::Operations {
@@ -1300,6 +1313,7 @@ async fn run() -> Result<bool> {
             endpoint_id,
             label,
             output,
+            direct_address,
         } => {
             let response = profiles::invite(
                 &load_profile()?,
@@ -1308,6 +1322,7 @@ async fn run() -> Result<bool> {
                 endpoint_id,
                 label,
                 &output,
+                direct_address,
             )
             .await?;
             return output::onboarding(human, response);
@@ -1317,6 +1332,7 @@ async fn run() -> Result<bool> {
             invitation,
             expected_server,
             destination,
+            direct_address,
         } => {
             let response = profiles::join(
                 &identity,
@@ -1324,6 +1340,7 @@ async fn run() -> Result<bool> {
                 &expected_server,
                 expected.as_ref(),
                 destination,
+                direct_address,
             )
             .await?;
             return output::onboarding(human, response);
@@ -1357,32 +1374,26 @@ async fn run() -> Result<bool> {
                     .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
             "--request-id must contain 1 to 96 ASCII letters, digits, hyphens or underscores"
         );
-        // Do not send if the caller cannot record the retry ID.
+    }
+    let profile = load_profile()?;
+    let client = ClientSession::open(&profile, expected.as_ref()).await?;
+    if !rpc && let Some(id) = id {
+        // Only announce a retry ID after validating this exact client and key.
         let mut stderr = io::stderr().lock();
         writeln!(stderr, "request_id: {id}")?;
         stderr.flush()?;
     }
-    let profile = load_profile()?;
     if follow {
-        let binding = match expected {
-            Some(binding) => binding,
-            None => transport::profile_binding(&profile)?,
-        };
-        let response = wait::follow(
-            &profile,
-            &binding,
-            request,
-            cli.timeout_seconds.unwrap_or(300),
-            human,
-        )
-        .await?;
+        let result =
+            wait::follow(&client, request, cli.timeout_seconds.unwrap_or(300), human).await;
+        client.close().await;
+        let response = result?;
         let verified = response
             .result
             .as_ref()
             .is_some_and(|op| op["status"] == "verified");
         return Ok(output::response(human, &response)? && verified);
     }
-    let client = ClientSession::open(&profile, expected.as_ref()).await?;
     let result = list_or_submit(&client, request, listing).await;
     client.close().await;
     output::response(human, &result?)

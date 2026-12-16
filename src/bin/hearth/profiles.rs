@@ -142,7 +142,7 @@ fn create_profile(
 }
 
 impl Destination {
-    fn save(self, profile: &Profile) -> Result<Value> {
+    fn prepare(self) -> Result<PathBuf> {
         let path = if let Some(name) = self.name {
             let path = named(&name)?;
             fs::DirBuilder::new()
@@ -153,13 +153,35 @@ impl Destination {
         } else {
             self.output.context("specify --output or --name")?
         };
-        transport::write_new(&file_path(&path), &serde_json::to_vec_pretty(profile)?)
-            .with_context(|| format!("create new profile {}", path.display()))?;
-        Ok(
-            json!({"profile":path, "server_id":profile.server.endpoint.id.to_string(),
-            "environment":profile.server.environment}),
-        )
+        let output = file_path(&path);
+        ensure!(
+            output.parent().is_some_and(Path::is_dir),
+            "profile directory does not exist"
+        );
+        ensure!(
+            matches!(output.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound),
+            "cannot create new profile {}: destination exists or is inaccessible",
+            path.display()
+        );
+        Ok(path)
     }
+}
+
+fn save(path: &Path, profile: &Profile) -> Result<Value> {
+    // Recheck with exclusive creation even after the local preflight.
+    transport::write_new(&file_path(path), &serde_json::to_vec_pretty(profile)?)
+        .with_context(|| format!("create new profile {}", path.display()))?;
+    Ok(
+        json!({"profile":path, "server_id":profile.server.endpoint.id.to_string(),
+            "environment":profile.server.environment}),
+    )
+}
+
+fn routed(mut server: Descriptor, direct: Option<SocketAddr>) -> Descriptor {
+    if let Some(address) = direct {
+        server.endpoint = iroh::EndpointAddr::new(server.endpoint.id).with_ip_addr(address);
+    }
+    server
 }
 
 pub(super) fn profile(
@@ -169,12 +191,9 @@ pub(super) fn profile(
     destination: Destination,
     direct: Option<SocketAddr>,
 ) -> Result<Value> {
-    let mut server: Descriptor = read_document(server)?;
-    if let Some(address) = direct {
-        server.endpoint = iroh::EndpointAddr::new(server.endpoint.id).with_ip_addr(address);
-    }
+    let server = routed(read_document(server)?, direct);
     let (profile, _) = create_profile(identity, server, pin)?;
-    destination.save(&profile)
+    save(&destination.prepare()?, &profile)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -193,6 +212,7 @@ pub(super) async fn invite(
     endpoint_id: iroh::EndpointId,
     label: String,
     output: &Path,
+    direct: Option<SocketAddr>,
 ) -> Result<Response> {
     let path = file_path(output);
     ensure!(
@@ -205,7 +225,7 @@ pub(super) async fn invite(
     );
     let invitation = Invitation {
         schema: 1,
-        server: profile.server.clone(),
+        server: routed(profile.server.clone(), direct),
         endpoint_id: endpoint_id.to_string(),
         user_id,
     };
@@ -240,13 +260,14 @@ pub(super) async fn join(
     pin: &str,
     expected: Option<&ProfileBinding>,
     destination: Destination,
+    direct: Option<SocketAddr>,
 ) -> Result<Response> {
     let invitation: Invitation = read_document(invitation)?;
     ensure!(
         invitation.schema == 1 && valid_name(&invitation.user_id),
         "invalid invitation schema or user"
     );
-    let (profile, binding) = create_profile(identity, invitation.server, pin)?;
+    let (profile, binding) = create_profile(identity, routed(invitation.server, direct), pin)?;
     ensure!(
         binding.device_id == invitation.endpoint_id,
         "invitation is for a different device"
@@ -255,6 +276,7 @@ pub(super) async fn join(
         expected.is_none_or(|expected| *expected == binding),
         "profile identity changed; no request was sent"
     );
+    let path = destination.prepare()?;
     // The invitation is public and unsigned. Only the pinned controller can
     // attest to the current user assignment for this exact device and environment.
     let response = transport::rpc_bound(&profile, Request::Whoami {}, Some(&binding)).await?;
@@ -272,7 +294,7 @@ pub(super) async fn join(
         transport::profile_binding(&profile)? == binding,
         "device key changed during enrollment verification"
     );
-    let mut saved = destination.save(&profile)?;
+    let mut saved = save(&path, &profile)?;
     saved["endpoint_id"] = json!(binding.device_id);
     saved["user_id"] = json!(invitation.user_id);
     Ok(Response::from_result(Ok(saved)))

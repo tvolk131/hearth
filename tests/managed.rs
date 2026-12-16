@@ -1633,6 +1633,116 @@ fn enroll_member(f: &Fixture, name: &str) -> String {
     endpoint
 }
 
+#[tokio::test]
+async fn self_service_does_not_grant_administration_or_allow_other_owners() {
+    use hearth::control::{services::Services, vm_change::RecoveryKind};
+    let mut binding = managed();
+    binding.admin_only_mutations = false;
+    let f = fixture(binding);
+    let member = enroll_member(&f, "frank");
+    let other = enroll_member(&f, "heidi");
+    let accepted = f.store.handle(&member, create("frank", "one")).unwrap();
+    complete(&f.store);
+    let operation_id = accepted["operation_id"].as_str().unwrap();
+    let services = Services {
+        host_socket: f._dir.path().join("no-helper"),
+        migration: None,
+    };
+    let before = f.store.read().unwrap();
+    let expected_revision = before.users["heidi"].policy_revision;
+    for request in [
+        Request::EnrollDevice {
+            user_id: "frank".into(),
+            endpoint_id: iroh::SecretKey::generate().public().to_string(),
+            label: "extra".into(),
+        },
+        Request::RevokeDevice { endpoint_id: other },
+        user("empty"),
+        Request::UpdateUserPolicy {
+            request_id: "edit".into(),
+            user_id: "heidi".into(),
+            expected_revision,
+            policy: policy(),
+        },
+        Request::DeleteUser {
+            request_id: "remove".into(),
+            user_id: "heidi".into(),
+            expected_revision,
+        },
+        create("heidi", "cross-owner"),
+        delete_and_retire("retire", 9201),
+        Request::InspectOperation {
+            operation_id: operation_id.into(),
+        },
+        Request::RecoverOperation {
+            request_id: "recover".into(),
+            operation_id: operation_id.into(),
+            inspection_id: "a".repeat(64),
+            kind: RecoveryKind::AcknowledgeRefusal,
+            confirm_recovery: true,
+        },
+    ] {
+        let denied = services
+            .handle(&f.store, &member, request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, "forbidden", "{request:?}: {denied:?}");
+    }
+    assert_eq!(f.store.read().unwrap().revision, before.revision);
+}
+
+#[tokio::test]
+async fn managed_vm_list_and_dashboard_share_live_member_scoped_state() {
+    use hearth::control::services::Services;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
+    let mut binding = managed();
+    binding.admin_only_mutations = false;
+    let f = fixture(binding);
+    let member = enroll_member(&f, "frank");
+    let other = enroll_member(&f, "heidi");
+    f.store.handle(&member, create("frank", "one")).unwrap();
+    f.store.handle(&other, create("heidi", "two")).unwrap();
+    complete(&f.store);
+    let services = Services {
+        host_socket: f._dir.path().join("helper"),
+        migration: None,
+    };
+    let socket = UnixListener::bind(&services.host_socket).unwrap();
+    let read = |request| async {
+        let respond = async {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let mut body = Vec::new();
+            stream.read_to_end(&mut body).await.unwrap();
+            let message: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(message["action"], "vm_states");
+            let reply = json!({"ok":true,"response":{
+                "environment":ENV, "status":"verified","step":"vm_states",
+                "binding": helper(&f.binding),
+                "inspection":[{"vmid":9201,"status":"running"},{"vmid":9202,"status":"running"}]
+            }});
+            stream
+                .write_all(&serde_json::to_vec(&reply).unwrap())
+                .await
+                .unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(services.handle(&f.store, &member, request), respond)
+        })
+        .await
+        .unwrap();
+        response.unwrap()
+    };
+    let list = read(Request::ListVms {}).await;
+    assert_eq!(list, read(Request::Dashboard {}).await["vms"]);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["vm_id"], 9201);
+    assert_eq!(list[0]["state"], "running");
+    assert_eq!(f.store.read().unwrap().vms[&9201].state, VmState::Stopped);
+}
+
 #[test]
 fn self_service_scopes_devices_guest_routes_and_lifecycle_across_restart() {
     let mut policy = managed();

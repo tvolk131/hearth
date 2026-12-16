@@ -59,7 +59,7 @@ impl Services {
         request: Request,
     ) -> Result<Value, ApiError> {
         match request {
-            Request::Dashboard {} => {
+            Request::Dashboard {} | Request::ListVms {} => {
                 // Authorize before asking the helper for live state. Read the
                 // member-scoped snapshot after the await, including any
                 // revocations and unfinished work accepted in the meantime.
@@ -68,7 +68,7 @@ impl Services {
                     .binding()
                     .map_err(|e| failure("internal", &e.to_string()))?;
                 let Some(managed) = binding.managed else {
-                    return store.handle(peer, Request::Dashboard {});
+                    return store.handle(peer, request);
                 };
                 let response = self
                     .helper(
@@ -107,7 +107,11 @@ impl Services {
                         }
                     }
                 }
-                Ok(json!(dashboard))
+                if matches!(request, Request::ListVms {}) {
+                    Ok(json!(dashboard.vms))
+                } else {
+                    Ok(json!(dashboard))
+                }
             }
             Request::HostInventory {} => {
                 Self::administrator(store, peer)?;

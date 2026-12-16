@@ -3,26 +3,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use hearth::control::{
     protocol::{Operation, OperationStatus, Request, Response},
-    transport::{ClientSession, Profile, ProfileBinding},
+    transport::ClientSession,
 };
 use tokio::time::{sleep, timeout};
 
 use super::output::clean;
 
 pub(super) async fn follow(
-    profile: &Profile,
-    binding: &ProfileBinding,
-    request: Request,
-    seconds: u64,
-    human: bool,
-) -> Result<Response> {
-    let client = ClientSession::open(profile, Some(binding)).await?;
-    let result = submit_and_wait(&client, request, seconds, human).await;
-    client.close().await;
-    result
-}
-
-async fn submit_and_wait(
     client: &ClientSession,
     request: Request,
     seconds: u64,
