@@ -172,8 +172,15 @@ impl RestoreReview<'_> {
         let current_locks = self.current.map(|source| source.lock()).transpose()?;
         if let (Some(source), Some(locks)) = (self.current, &current_locks) {
             if let Some(path) = source.simulated_world {
+                // The staged and current files also pass regular() when read.
+                // Check before comparing prefixes and reject filesystem aliases.
+                regular(path)?;
+                let current = fs::metadata(path)?;
+                let restored = fs::metadata(&world)?;
                 ensure!(
-                    !path.starts_with(self.restored) && !path.starts_with(self.bundle),
+                    !path.starts_with(self.restored)
+                        && !path.starts_with(self.bundle)
+                        && (current.dev(), current.ino()) != (restored.dev(), restored.ino()),
                     "supply the independent current simulation, not a restored world"
                 );
             }

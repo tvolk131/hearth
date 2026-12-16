@@ -222,9 +222,32 @@ async fn current_world_must_be_independent_unchanged_and_free_of_extra_effects()
     let digest = review.review().unwrap().review_sha256;
     let dest = f.root.join("sim");
     let staged_world = f.root.join("stage/simulated-world.json");
-    review.current.as_mut().unwrap().simulated_world = Some(&staged_world);
+    let alias = f.root.join("world-link");
+    symlink(&staged_world, &alias).unwrap();
+    // Reach the real staged file without changing the test process's cwd.
+    let mut relative = PathBuf::new();
+    for _ in std::env::current_dir().unwrap().components().skip(1) {
+        relative.push("..");
+    }
+    relative.push(staged_world.strip_prefix("/").unwrap());
+    let paths = [
+        staged_world.clone(),
+        f.root.join("bundle/../stage/simulated-world.json"),
+        relative,
+        alias,
+    ];
+    for path in &paths {
+        assert_eq!(fs::canonicalize(path).unwrap(), staged_world);
+        review.current.as_mut().unwrap().simulated_world = Some(path);
+        assert!(review.review().is_err(), "accepted {}", path.display());
+    }
+    let hardlink = f.root.join("hardlinked-world");
+    fs::hard_link(&staged_world, &hardlink).unwrap();
+    review.current.as_mut().unwrap().simulated_world = Some(&hardlink);
     assert!(review.review().is_err());
+    fs::remove_file(&hardlink).unwrap();
     review.current = Some(f.current());
+    assert_eq!(review.review().unwrap().review_sha256, digest);
     SimulatedWorld::new(f.world.clone())
         .edit(|world| {
             world
