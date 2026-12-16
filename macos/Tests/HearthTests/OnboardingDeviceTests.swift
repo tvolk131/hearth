@@ -196,6 +196,44 @@ struct OnboardingDeviceTests {
     #expect(f.model.ledger.entries.isEmpty)
   }
 
+  @Test func onlyExistingUnnamedDevicesCanExportWithAnEmptyLabel() async throws {
+    let f = try DeviceFixture()
+    defer { f.clean() }
+    let unnamed = DeviceSummary(
+      endpointId: recipient.endpointId, userId: recipient.userId, label: "", revoked: false)
+    var panels = 0
+    func review() throws -> OnboardingDeviceReview? {
+      try OnboardingDeviceReview.prepareInvitation(
+        model: f.model, origin: f.model.requestOrigin, device: unnamed
+      ) {
+        panels += 1
+        return f.output
+      }
+    }
+    #expect(throws: RpcFailure.self) { try review() }
+    f.session.dashboard?.devices = [recipient]
+    #expect(throws: RpcFailure.self) { try review() }
+    #expect(panels == 0)
+    f.session.dashboard?.devices = [unnamed]
+    let approved = try #require(try review())
+    #expect(approved.listed && panels == 1)
+    try await approved.confirm(using: f.model)
+    #expect(await f.runner.writes.first?.arguments.contains("--label=") == true)
+  }
+
+  @Test func changedRoleWhileChoosingDestinationInvalidatesInvitation() throws {
+    let f = try DeviceFixture()
+    defer { f.clean() }
+    #expect(throws: RpcFailure.self) {
+      try OnboardingDeviceReview.prepareInvitation(
+        model: f.model, origin: f.model.requestOrigin, device: recipient
+      ) {
+        f.session.dashboard?.users[1].role = .admin
+        return f.output
+      }
+    }
+  }
+
   @Test func reexportRequiresSameAccountAndLabelAsListedDevice() async throws {
     let f = try DeviceFixture()
     defer { f.clean() }

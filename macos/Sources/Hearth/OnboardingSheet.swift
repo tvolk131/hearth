@@ -46,7 +46,11 @@ enum OnboardingFiles {
     panel.resolvesAliases = false
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
-    if json { panel.allowedContentTypes = [.json] }
+    if json {
+      panel.allowedContentTypes = [.json]
+    } else {
+      panel.directoryURL = URL.applicationSupportDirectory
+    }
     return panel.runModal() == .OK ? panel.url : nil
   }
 }

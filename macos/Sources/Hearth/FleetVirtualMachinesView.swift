@@ -2,12 +2,17 @@ import AppKit
 import HearthCore
 import SwiftUI
 
-private struct FleetVmAction: Identifiable {
+struct FleetVmAction: Identifiable {
+  /// One identity for the review sheet and its idempotent RPC.
   let id = UUID()
   let row: FleetVm
   let origin: MutationOrigin
   let kind: VmActionKind
   var restarting = false
+
+  func startReview(for stopped: FleetVm) -> FleetVmAction {
+    FleetVmAction(row: stopped, origin: origin, kind: .start)
+  }
 }
 
 /// A disk or transfer sheet's VM and reviewed route. A sheet never rebinds its VM
@@ -72,8 +77,9 @@ struct FleetVirtualMachinesView: View {
     }
     .sheet(item: $action) { review in
       FleetVmActionSheet(action: review) { stopped in
-        action = FleetVmAction(row: stopped, origin: review.origin, kind: .start)
+        action = review.startReview(for: stopped)
       }
+      .id(review.id)
     }
     .sheet(item: $maintenance) { target in maintenanceSheet(target) }
   }
@@ -367,7 +373,6 @@ private struct FleetVmActionSheet: View {
   @State private var attempted = false
   /// Release the adopted VM's storage allocation after the delete; on by default.
   @State private var releaseStorage = true
-  @State private var requestId = UUID()
   private var title: String {
     actionTitle(action.kind)
   }
@@ -379,7 +384,7 @@ private struct FleetVmActionSheet: View {
   }
   private var request: VmActionRequest {
     .confirmed(
-      requestId: requestId, vmId: action.row.vmId, kind: action.kind,
+      requestId: action.id, vmId: action.row.vmId, kind: action.kind,
       releaseStorage: releaseStorage, offer: releasable)
   }
   private var issue: String? {

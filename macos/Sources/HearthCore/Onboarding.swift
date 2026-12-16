@@ -143,12 +143,13 @@ extension RpcClient {
     guard let pins = configuration.expectedIdentity, pins.isValid,
       EndpointIdentifier.normalize(device.endpointId) == device.endpointId,
       DraftValidation.isValidUserId(device.userId),
-      !device.label.isEmpty, device.label.utf8.count <= 80,
+      device.label.utf8.count <= 80,
       device.label.rangeOfCharacter(from: .controlCharacters) == nil
     else { throw .configuration("Review the administrator profile and device details again.") }
     let path = try newJSONPath(output)
     let label =
-      device.label.hasPrefix("-") ? ["--label=\(device.label)"] : ["--label", device.label]
+      device.label.isEmpty || device.label.hasPrefix("-")
+      ? ["--label=\(device.label)"] : ["--label", device.label]
     let arguments =
       ["--profile", configuration.profilePath] + pins.arguments
       + [

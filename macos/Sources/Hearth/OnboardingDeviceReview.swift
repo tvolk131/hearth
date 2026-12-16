@@ -10,12 +10,23 @@ struct OnboardingDeviceReview: Identifiable, Equatable {
     case revoke
   }
 
-  let origin: MutationOrigin
-  let serverName: String
-  let pins: ServerIdentity
-  let role: UserRole
-  let device: DeviceSummary
-  let listed: Bool
+  private struct Target: Equatable {
+    let origin: MutationOrigin
+    let serverName: String
+    let pins: ServerIdentity
+    let role: UserRole
+    let device: DeviceSummary
+    let listed: Bool
+    let request: RpcRequest
+  }
+
+  private let target: Target
+  var origin: MutationOrigin { target.origin }
+  var serverName: String { target.serverName }
+  var pins: ServerIdentity { target.pins }
+  var role: UserRole { target.role }
+  var device: DeviceSummary { target.device }
+  var listed: Bool { target.listed }
   let action: Action
   var id: String { device.endpointId }
 
@@ -24,21 +35,10 @@ struct OnboardingDeviceReview: Identifiable, Equatable {
     return nil
   }
 
-  private var request: RpcRequest {
-    switch action {
-    case .invite:
-      return .enrollDevice(
-        EnrollDeviceRequest(
-          userId: device.userId, endpointId: device.endpointId, label: device.label))
-    case .revoke:
-      return .revokeDevice(RevokeDeviceRequest(endpointId: device.endpointId))
-    }
-  }
-
   @MainActor
-  init(
-    model: AppModel, origin: MutationOrigin?, device: DeviceSummary, action: Action
-  ) throws(RpcFailure) {
+  private static func validate(
+    model: AppModel, origin: MutationOrigin?, device: DeviceSummary, inviting: Bool
+  ) throws(RpcFailure) -> Target {
     guard let origin, origin == model.requestOrigin,
       let server = model.selectedServer, let pins = server.identity,
       let dashboard = model.dashboard, dashboard.canManageDevices
@@ -48,8 +48,8 @@ struct OnboardingDeviceReview: Identifiable, Equatable {
       EndpointIdentifier.normalize(device.endpointId) == device.endpointId
     else { throw .configuration("Choose an active device with a valid public endpoint ID.") }
     let existing = dashboard.devices.first { $0.endpointId == device.endpointId }
-    switch action {
-    case .invite(let invitation):
+    let request: RpcRequest
+    if inviting {
       guard user.ready && user.state == .active else {
         throw .configuration("Only a ready, active account can receive an invitation.")
       }
@@ -57,25 +57,49 @@ struct OnboardingDeviceReview: Identifiable, Equatable {
         throw .configuration(
           "This endpoint is already assigned or revoked. Review its row or use a new identity.")
       }
-      guard !device.label.isEmpty, device.label.utf8.count <= 80,
+      guard existing == device || !device.label.isEmpty, device.label.utf8.count <= 80,
         device.label.rangeOfCharacter(from: .controlCharacters) == nil
       else { throw .configuration("Use a short, single-line device label.") }
-      guard invitation.isFileURL, invitation.pathExtension.lowercased() == "json",
-        !FileManager.default.fileExists(atPath: invitation.path)
-      else { throw .configuration("Choose a new invitation filename ending in .json.") }
-    case .revoke:
+      request = .enrollDevice(
+        EnrollDeviceRequest(
+          userId: device.userId, endpointId: device.endpointId, label: device.label))
+    } else {
       guard existing == device else {
         throw .configuration("The device changed. Refresh and review it again before revoking.")
       }
+      request = .revokeDevice(RevokeDeviceRequest(endpointId: device.endpointId))
     }
-    self.origin = origin
-    serverName = server.name
-    self.pins = pins
-    role = user.role
-    self.device = device
-    listed = existing != nil
-    self.action = action
     _ = try model.routes.checkedRoute(request, origin: origin)
+    return Target(
+      origin: origin, serverName: server.name, pins: pins, role: user.role, device: device,
+      listed: existing != nil, request: request)
+  }
+
+  @MainActor
+  init(
+    model: AppModel, origin: MutationOrigin?, device: DeviceSummary, action: Action
+  ) throws(RpcFailure) {
+    target = try Self.validate(
+      model: model, origin: origin, device: device, inviting: action != .revoke)
+    if case .invite(let invitation) = action {
+      guard invitation.isFileURL, invitation.pathExtension.lowercased() == "json",
+        !FileManager.default.fileExists(atPath: invitation.path)
+      else { throw .configuration("Choose a new invitation filename ending in .json.") }
+    }
+    self.action = action
+  }
+
+  @MainActor
+  static func prepareInvitation(
+    model: AppModel, origin: MutationOrigin?, device: DeviceSummary, chooseOutput: () -> URL?
+  ) throws(RpcFailure) -> Self? {
+    let before = try validate(model: model, origin: origin, device: device, inviting: true)
+    guard let url = chooseOutput() else { return nil }
+    let review = try Self(model: model, origin: origin, device: device, action: .invite(url))
+    guard before == review.target else {
+      throw .configuration("The account or server changed. Review this invitation again.")
+    }
+    return review
   }
 
   @MainActor
@@ -83,7 +107,7 @@ struct OnboardingDeviceReview: Identifiable, Equatable {
     guard try Self(model: model, origin: origin, device: device, action: action) == self
     else { throw .configuration("The account or server changed. Review this action again.") }
     _ = try await model.mutations.performMutation(
-      request, origin: origin, invitationOutput: invitation)
+      target.request, origin: origin, invitationOutput: invitation)
   }
 }
 
@@ -113,7 +137,7 @@ struct OnboardingDeviceSheet: View {
             Text(review.device.userId)
             RoleBadge(role: review.role)
           }
-          LabeledContent("Device", value: review.device.label)
+          LabeledContent("Device", value: review.device.label.isEmpty ? "Unnamed device" : review.device.label)
           OnboardingPublicID(title: "Endpoint ID", value: review.device.endpointId)
           if let invitation = review.invitation {
             LabeledContent("Invitation", value: invitation.path).textSelection(.enabled)

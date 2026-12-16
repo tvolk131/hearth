@@ -132,6 +132,12 @@ struct FleetReviewTests {
     d.vms[0].state = .stopped
     let stopped = try #require(row.stoppedAfterShutdown(id, dashboard: d))
     #expect(stopped.serverId == server.id && stopped.vm == d.vms[0])
+    let origin = MutationOrigin(serverId: server.id, revision: UUID())
+    let shutdown = FleetVmAction(row: row, origin: origin, kind: .shutdown, restarting: true)
+    let start = shutdown.startReview(for: stopped)
+    #expect(start.id != shutdown.id)
+    #expect(start.kind == .start && !start.restarting)
+    #expect(start.origin == origin && start.row.vm == stopped.vm)
     #expect(row.stoppedAfterShutdown("another", dashboard: d) == nil)
     for status in [OperationStatus.queued, .running, .failed, .cancelled, .blocked] {
       var changed = d

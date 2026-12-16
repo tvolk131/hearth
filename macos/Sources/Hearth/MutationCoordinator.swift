@@ -333,7 +333,7 @@ final class MutationCoordinator {
     persistLedger()
     // Finishing an A action must never refresh selected server B or a replacement A profile.
     if registry.sessions[server.id]?.revision == revision && sendState != .queued {
-      refresher.refresh(server.id)
+      refresher.refreshAfterMutation(server.id)
     }
   }
 

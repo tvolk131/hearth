@@ -9,6 +9,8 @@ final class ServerSession {
   var hostInventory: HostInventory?
   var inventoryFailure: RpcFailure?
   var dashboard: DashboardResult?
+  /// Reads started before the last mutation cannot publish their results.
+  var dashboardRevision = UUID()
   var observation: ObservationResult?
   var imageCatalog: ImageCatalog?
   var catalogRevision = UUID()

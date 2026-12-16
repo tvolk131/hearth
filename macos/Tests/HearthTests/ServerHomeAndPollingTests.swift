@@ -147,6 +147,31 @@ private final class HomeFixture {
 
 @Suite("Server home and polling") @MainActor
 struct ServerHomeAndPollingTests {
+  @Test func mutationDuringRefreshForcesOneFreshReadOnTheSameServer() async throws {
+    let f = try HomeFixture()
+    defer { f.clean() }
+    await f.runner.setPending(.running, reads: 1, for: f.a.profilePath)
+    f.model.refresh(f.a.id)
+    f.model.refresher.refreshAfterMutation(f.a.id)
+    f.model.refresher.refreshAfterMutation(f.a.id)
+    try await f.quiesce()
+    #expect(await f.runner.count(f.a.profilePath, "dashboard") == 2)
+    #expect(await f.runner.count(f.b.profilePath, "dashboard") == 0)
+    #expect(f.model.dashboard(forServer: f.a.id)?.operations.first?.status == .verified)
+    #expect(!f.model.refresher.isFollowing(f.a.id))
+  }
+
+  @Test func cancelledRefreshDropsItsPendingReread() async throws {
+    let f = try HomeFixture()
+    defer { f.clean() }
+    f.model.refresh(f.a.id)
+    f.model.refresher.refreshAfterMutation(f.a.id)
+    f.model.cancelAllRefreshes()
+    try await f.quiesce()
+    #expect(await f.runner.count(action: "dashboard") <= 1)
+    #expect(f.model.dashboard(forServer: f.a.id) == nil)
+  }
+
   @Test func memberHomeNeverRequestsHostInventory() async throws {
     let f = try HomeFixture()
     defer { f.clean() }

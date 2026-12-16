@@ -380,7 +380,7 @@ struct AdminDevicesView: View {
             Spacer()
             if !device.revoked {
               Button("Export Invitation…") { invite(device) }
-              Button("Revoke…", role: .destructive) { prepare(device, action: .revoke) }
+              Button("Revoke…", role: .destructive) { revoke(device) }
             }
           }
           if device.id != dashboard.devices.last?.id { Divider() }
@@ -390,18 +390,22 @@ struct AdminDevicesView: View {
   }
 
   private func invite(_ device: DeviceSummary) {
-    guard
-      let url = OnboardingFiles.save(
-        "hearth-invitation.json",
-        message: "Choose a new location for the invitation. Review access before approval.")
-    else { return }
-    prepare(device, action: .invite(url))
+    do throws(RpcFailure) {
+      review = try OnboardingDeviceReview.prepareInvitation(
+        model: model, origin: origin, device: device
+      ) {
+        OnboardingFiles.save(
+          "hearth-invitation.json",
+          message: "Choose a new location for the invitation. Review access before approval.")
+      }
+      issues = []
+    } catch { issues = [error.detail] }
   }
 
-  private func prepare(_ device: DeviceSummary, action: OnboardingDeviceReview.Action) {
+  private func revoke(_ device: DeviceSummary) {
     do throws(RpcFailure) {
       review = try OnboardingDeviceReview(
-        model: model, origin: origin, device: device, action: action)
+        model: model, origin: origin, device: device, action: .revoke)
       issues = []
     } catch { issues = [error.detail] }
   }
