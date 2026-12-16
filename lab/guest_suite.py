@@ -1,17 +1,23 @@
 import json
 import ipaddress
 import contextlib
+import re
 import shlex
 import subprocess
 import time
 
 GUEST_CORES = 4
 GUEST_SSH_TIMEOUT = 180
+MANAGED_VM_ID = 9201
 
 
-def serial_capture_script(vm_id, timeout):
-    if type(vm_id) is not int or not 9001 <= vm_id <= 9099:
-        raise ValueError("Serial capture is restricted to disposable lab VMIDs")
+def validate_vm_id(vm_id, managed):
+    if type(vm_id) is not int or not (vm_id == MANAGED_VM_ID if managed else 9001 <= vm_id <= 9099):
+        raise ValueError("Only the selected disposable lab VMIDs are allowed")
+
+
+def serial_capture_script(vm_id, timeout, *, managed=False):
+    validate_vm_id(vm_id, managed)
     if type(timeout) is not int or not 1 <= timeout <= 7200:
         raise ValueError("Serial capture requires a bounded timeout")
     return f"""import socket,sys,time
@@ -38,8 +44,8 @@ while time.monotonic()<deadline:
 
 
 @contextlib.contextmanager
-def serial_capture(lab, directory, evidence, vm_id, timeout):
-    script = serial_capture_script(vm_id, timeout)
+def serial_capture(lab, directory, evidence, vm_id, timeout, *, managed=False):
+    script = serial_capture_script(vm_id, timeout, managed=managed)
     with (evidence / "guest-serial.log").open("wb") as output, \
             (evidence / "guest-serial-errors.log").open("wb") as errors:
         process = subprocess.Popen(lab.ssh_arguments(directory) + ["python3 -I -"],
@@ -87,30 +93,24 @@ def guest_ssh(lab, directory, key, address, command, first_contact=False):
             f"dev@{address}", command]
 
 
-def run(lab, directory, evidence, invoke, operation, remote, timeout,
-        image_sha256, summary, check, shrink=False, prepare_only=False):
-    summary["guest_vcpus"] = GUEST_CORES
+def guest_keys(lab, directory):
     key = directory / "clients/guest-ssh"
     wrong_key = directory / "clients/wrong-guest-ssh"
     for path in (key, wrong_key):
         lab.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path)])
     public_key = " ".join(key.with_suffix(".pub").read_text().split()[:2])
-    owner = invoke("erin", {"action": "create_user", "request_id": "guest-owner",
-                            "user_id": "labdev", "budget_mib": 5120,
-                            "min_memory_budget_mib": 512, "max_memory_budget_mib": 1024,
-                            "max_cores": GUEST_CORES, "max_vms": 1})
-    operation("erin", owner)
-    request = {"action": "create_vm", "request_id": "bootable-guest", "name": "dev-lab",
-               "owner": "labdev", "disk_mib": 4096, "memory_mib": 1024,
-               "min_memory_mib": 512, "cores": GUEST_CORES,
-               "guest": {"image_sha256": image_sha256, "ssh_public_key": public_key}}
-    created = invoke("erin", request)
-    operation("erin", created)
-    if invoke("erin", request)["operation_id"] != created["operation_id"]:
-        raise RuntimeError("Guest creation retry did not return the durable original operation")
-    vm_id = created["vm_id"]
-    address = f"10.77.0.{vm_id - 9000 + 10}"
+    return key, wrong_key, public_key
+
+
+def verify_storage(evidence, remote, vm_id, image_sha256, *, managed_nonce=None):
+    validate_vm_id(vm_id, managed_nonce is not None)
+    if not re.fullmatch(r"[0-9a-f]{64}", image_sha256):
+        raise ValueError("invalid guest image digest")
     prefix = "labpool/control/labdev"
+    if managed_nonce is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", managed_nonce):
+            raise ValueError("invalid managed lab nonce")
+        prefix = f"labpool/pve-dev-managed-{managed_nonce}/control/frank"
     properties = remote(f"zfs get -Hp -o property,value quota,reservation {prefix}; "
                         f"zfs get -Hp -o property,value volsize,refreservation,org.pve-dev:image {prefix}/vm-{vm_id}-disk-0",
                         text=True, timeout=90).stdout
@@ -124,17 +124,13 @@ def run(lab, directory, evidence, invoke, operation, remote, timeout,
     (evidence / "guest-storage.txt").write_text(properties)
     compared = remote(f"qemu-img compare -f qcow2 -F raw /var/lib/pve-dev-images/{image_sha256}.qcow2 /dev/zvol/{prefix}/vm-{vm_id}-disk-0", text=True, timeout=600)
     (evidence / "guest-image-comparison.txt").write_text(compared.stdout)
-    check("pinned_guest_image_import_and_thick_reservation")
-    if shrink:
-        import disk_shrink_suite
-        disk_shrink_suite.layout_preflight(lab,directory,evidence,remote,check,vm_id)
-        disk_shrink_suite.preparation_only(lab,directory,evidence,invoke,operation,remote,check,vm_id,summary)
-        if prepare_only:
-            return
-    with serial_capture(lab, directory, evidence, vm_id, min(timeout + 600, 7200)) as console:
-        started = invoke("erin", {"action": "vm_action", "request_id": "guest-start",
-                                    "vm_id": vm_id, "kind": "start"})
-        operation("erin", started)
+    return prefix
+
+
+def verify_boot(lab, directory, evidence, vm_id, address, key, wrong_key, start, timeout, summary,
+                *, managed=False):
+    with serial_capture(lab, directory, evidence, vm_id, min(timeout + 600, 7200), managed=managed) as console:
+        start()
         deadline = time.monotonic() + timeout
         last_error = "guest has not answered"
         while time.monotonic() < deadline:
@@ -176,6 +172,41 @@ def run(lab, directory, evidence, invoke, operation, remote, timeout,
         "host_key_trust": "lab-only TOFU over pinned outer SSH connection",
         "details": details.stdout}, indent=2) + "\n")
     summary["nested_guest_boot_verified"] = True
+
+
+def run(lab, directory, evidence, invoke, operation, remote, timeout,
+        image_sha256, summary, check, shrink=False, prepare_only=False):
+    summary["guest_vcpus"] = GUEST_CORES
+    key, wrong_key, public_key = guest_keys(lab, directory)
+    owner = invoke("erin", {"action": "create_user", "request_id": "guest-owner",
+                            "user_id": "labdev", "budget_mib": 5120,
+                            "min_memory_budget_mib": 512, "max_memory_budget_mib": 1024,
+                            "max_cores": GUEST_CORES, "max_vms": 1})
+    operation("erin", owner)
+    request = {"action": "create_vm", "request_id": "bootable-guest", "name": "dev-lab",
+               "owner": "labdev", "disk_mib": 4096, "memory_mib": 1024,
+               "min_memory_mib": 512, "cores": GUEST_CORES,
+               "guest": {"image_sha256": image_sha256, "ssh_public_key": public_key}}
+    created = invoke("erin", request)
+    operation("erin", created)
+    if invoke("erin", request)["operation_id"] != created["operation_id"]:
+        raise RuntimeError("Guest creation retry did not return the durable original operation")
+    vm_id = created["vm_id"]
+    address = f"10.77.0.{vm_id - 9000 + 10}"
+    prefix = verify_storage(evidence, remote, vm_id, image_sha256)
+    check("pinned_guest_image_import_and_thick_reservation")
+    if shrink:
+        import disk_shrink_suite
+        disk_shrink_suite.layout_preflight(lab,directory,evidence,remote,check,vm_id)
+        disk_shrink_suite.preparation_only(lab,directory,evidence,invoke,operation,remote,check,vm_id,summary)
+        if prepare_only:
+            return
+
+    def start():
+        operation("erin", invoke("erin", {"action": "vm_action", "request_id": "guest-start",
+                                         "vm_id": vm_id, "kind": "start"}))
+
+    verify_boot(lab, directory, evidence, vm_id, address, key, wrong_key, start, timeout, summary)
     check("real_guest_os_cloud_init_owner_ssh_and_foreign_key_refusal")
     if shrink:
         import disk_shrink_suite

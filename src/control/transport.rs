@@ -237,53 +237,79 @@ pub async fn rpc_bound(
     request: Request,
     expected: Option<&ProfileBinding>,
 ) -> Result<Response> {
-    // Load the key once, check the exact profile/key used below, then connect.
-    // A profile-info preflight alone would leave a retargeting race.
-    let key = load_identity(&profile.identity)?;
-    let actual = binding_for_key(profile, &key)?;
-    if let Some(expected) = expected {
-        ensure!(
-            actual == *expected,
-            "profile identity changed; no request was sent"
-        );
+    let client = ClientSession::open(profile, expected).await?;
+    let result = client.request(request).await;
+    client.close().await;
+    result
+}
+
+/// Keep the validated device key and endpoint for a single multi-request
+/// command. Every request still gets a fresh connection and server-side
+/// enrollment check, without binding a new socket for each status poll.
+pub struct ClientSession {
+    endpoint: Endpoint,
+    server: Descriptor,
+}
+
+impl ClientSession {
+    pub async fn open(profile: &Profile, expected: Option<&ProfileBinding>) -> Result<Self> {
+        // Load the key once, check the exact profile/key used below, then connect.
+        // A profile-info preflight alone would leave a retargeting race.
+        let key = load_identity(&profile.identity)?;
+        let actual = binding_for_key(profile, &key)?;
+        if let Some(expected) = expected {
+            ensure!(
+                actual == *expected,
+                "profile identity changed; no request was sent"
+            );
+        }
+        let endpoint = endpoint(key, profile.server.network, 0, false).await?;
+        Ok(Self {
+            endpoint,
+            server: profile.server.clone(),
+        })
     }
-    let request = serde_json::to_vec(&WireRequest {
-        schema: 1,
-        environment: profile.server.environment.clone(),
-        request,
-    })?;
-    ensure!(
-        request.len() <= MAX_REQUEST,
-        "request exceeds protocol size limit"
-    );
-    let endpoint = endpoint(key, profile.server.network, 0, false).await?;
-    // Which step a timeout interrupted: no connection points at the network,
-    // a missing reply at the controller.
-    let stage = std::cell::Cell::new("connecting");
-    let result = timeout(Duration::from_secs(25), async {
-        let connection = endpoint
-            .connect(profile.server.endpoint.clone(), ALPN)
-            .await?;
-        stage.set("opening a stream");
-        let (mut send, mut receive) = connection.open_bi().await?;
-        stage.set("sending the request");
-        send.write_all(&request).await?;
-        send.finish()?;
-        stage.set("waiting for the reply");
-        let bytes = receive.read_to_end(MAX_RESPONSE).await?;
-        let response: Response = serde_json::from_slice(&bytes)?;
-        connection.close(0u32.into(), b"response received");
-        Ok::<_, anyhow::Error>(response)
-    })
-    .await
-    .with_context(|| {
-        format!(
-            "controller request timed out while {}; retry mutations only with the same request_id",
-            stage.get()
-        )
-    });
-    endpoint.close().await;
-    result?
+
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+
+    pub async fn request(&self, request: Request) -> Result<Response> {
+        let request = serde_json::to_vec(&WireRequest {
+            schema: 1,
+            environment: self.server.environment.clone(),
+            request,
+        })?;
+        ensure!(
+            request.len() <= MAX_REQUEST,
+            "request exceeds protocol size limit"
+        );
+        // Which step a timeout interrupted: no connection points at the network,
+        // a missing reply at the controller.
+        let stage = std::cell::Cell::new("connecting");
+        timeout(Duration::from_secs(25), async {
+            let connection = self.endpoint
+                .connect(self.server.endpoint.clone(), ALPN)
+                .await?;
+            stage.set("opening a stream");
+            let (mut send, mut receive) = connection.open_bi().await?;
+            stage.set("sending the request");
+            send.write_all(&request).await?;
+            send.finish()?;
+            stage.set("waiting for the reply");
+            let bytes = receive.read_to_end(MAX_RESPONSE).await?;
+            let response: Response = serde_json::from_slice(&bytes)?;
+            connection.close(0u32.into(), b"response received");
+            Ok::<_, anyhow::Error>(response)
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "controller request timed out while {}; retry mutations only with the same request_id",
+                stage.get()
+            )
+        })?
+    }
 }
 
 /// Connections still in the QUIC/TLS handshake. Nothing is known about the
@@ -517,7 +543,7 @@ async fn enrolled(
             "malformed or unsupported control request",
         )),
         Ok(request) => {
-            let binding = store.read()?.binding;
+            let binding = store.binding()?;
             if request.schema != 1 || request.environment != binding.environment {
                 Err(failure(
                     "forbidden",

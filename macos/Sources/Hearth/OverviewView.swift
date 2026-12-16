@@ -1,6 +1,45 @@
 import HearthCore
 import SwiftUI
 
+struct FirstConnectionView: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    VStack(spacing: 20) {
+      Image(systemName: "flame.fill")
+        .font(.system(size: 52)).foregroundStyle(.orange.gradient)
+        .accessibilityHidden(true)
+      VStack(spacing: 8) {
+        Text(model.settings.servers.isEmpty ? "Welcome to Hearth" : "Connect a controller")
+          .font(.largeTitle.bold())
+        Text("Connect this Mac to manage virtual machines, check your budget and follow changes.")
+          .font(.title3).foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+      }
+      GroupBox {
+        VStack(alignment: .leading, spacing: 14) {
+          Label(
+            "Create a device identity in Settings and share its public ID with an administrator.",
+            systemImage: "laptopcomputer")
+          Divider()
+          Label(
+            "Import their invitation on this Mac. If you already have a profile, you can add it directly.",
+            systemImage: "envelope.open")
+        }.labelStyle(.titleAndIcon).padding(12)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      SettingsLink { Text("Open Settings…") }
+        .controlSize(.large).buttonStyle(.borderedProminent)
+      if model.settings.servers.contains(where: \.isReadOnly) {
+        Text("Your read-only hosts are available in the sidebar.").foregroundStyle(.secondary)
+      }
+    }
+    .frame(maxWidth: 440)
+    .padding(24)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+}
+
 struct DashboardGate<Content: View>: View {
   @Environment(AppModel.self) private var model
   @ViewBuilder let content: (DashboardResult) -> Content
@@ -34,6 +73,7 @@ struct DashboardGate<Content: View>: View {
 
 struct StatusStrip: View {
   var global = false
+  let showPending: () -> Void
   @Environment(AppModel.self) private var model
 
   var body: some View {
@@ -73,10 +113,12 @@ struct StatusStrip: View {
         HStack(spacing: 8) {
           Image(systemName: "tray.full").foregroundStyle(.orange)
           Text(
-            "\(unresolved.count) change request\(unresolved.count == 1 ? "" : "s") awaiting acknowledgement. They are never resent automatically; review them under Pending Requests."
+            "\(unresolved.count) request\(unresolved.count == 1 ? "" : "s") awaiting acknowledgement. Hearth won’t retry automatically."
           )
           .font(.callout)
           .fixedSize(horizontal: false, vertical: true)
+          Spacer()
+          Button("Review Requests", action: showPending)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)

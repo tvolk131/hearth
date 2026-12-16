@@ -275,3 +275,98 @@ struct ManagedRoutingTests {
     #expect(f.model.ledger.entries.isEmpty)
   }
 }
+
+extension ManagedRoutingTests {
+  @Test func memberCreationUsesOriginalRouteAndRechecksCapabilityOnRetry() async throws {
+    let fixture = try ManagedFixture()
+    defer { fixture.clean() }
+    let model = fixture.model
+    let origin = try #require(model.requestOrigin)
+    try await fixture.load()
+    let session = try #require(model.sessions[fixture.a.id])
+    var member = try #require(session.dashboard)
+    member.identity = try #require(member.users.first { $0.role == .member })
+    session.dashboard = member
+    #expect(model.createVmIssue(forServer: fixture.a.id) == nil)
+    #expect(model.canCreateVm)
+    #expect(model.scopeServers(for: .devices).isEmpty)
+    #expect(model.scopeServers(for: .users).isEmpty)
+    _ = try await model.loadImageCatalog(origin: origin)
+    let request = RpcRequest.createVm(CreateVmRequest(
+      requestId: UUID(), name: "workspace", diskMib: 4096, memoryMib: 1024,
+      minMemoryMib: 512, cores: 1, owner: nil,
+      guest: GuestSpec(imageSha256: imageDigest, sshPublicKey: guestKey)))
+    let id = try #require(model.submit(request, origin: origin))
+    for _ in 0..<200 {
+      if !model.isMutationInFlight(id) && !model.refreshing(fixture.a.id) { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let entry = try #require(model.ledger.entry(id))
+    #expect(entry.request == request && entry.serverId == fixture.a.id)
+    let sent = try await fixture.runner.calls.map {
+      try JSONDecoder().decode(RpcRequest.self, from: $0.standardInput)
+    }.filter(\.isMutation)
+    #expect(sent == [request])
+    session.dashboard = member
+    #expect(model.canRetry(entry))
+    member.capabilities.removeAll { $0 == "member_vm_actions" }
+    session.dashboard = member
+    #expect(!model.canRetry(entry))
+    #expect(!model.canCreateVm)
+    #expect(model.createVmIssue(forServer: fixture.a.id) != nil)
+    model.retry(id)
+    #expect(model.ledger.entry(id)?.attempts == entry.attempts)
+  }
+
+  @Test func devicesAreScopedByAdministratorAndCapability() async throws {
+    let fixture = try ManagedFixture()
+    defer { fixture.clean() }
+    try await fixture.load()
+    let model = fixture.model
+    #expect(model.scopeServers(for: .devices).map(\.id) == [fixture.a.id])
+    model.sessions[fixture.a.id]?.dashboard?.capabilities.removeAll { $0 == "manage_devices" }
+    #expect(model.scopeServers(for: .devices).isEmpty)
+    #expect(model.scopeServers(for: .users).map(\.id) == [fixture.a.id])
+    let request = RpcRequest.revokeDevice(RevokeDeviceRequest(endpointId: String(repeating: "a", count: 64)))
+    #expect(model.submit(request, origin: model.requestOrigin) == nil)
+    #expect(model.ledger.entries.isEmpty)
+  }
+
+  @Test func explicitKeyReuseStripsCommentsAndStaysWithItsOwnerAndRoute() throws {
+    let fixture = try ManagedFixture()
+    defer { fixture.clean() }
+    let defaults = try #require(UserDefaults(suiteName: fixture.suite))
+    let a = try #require(fixture.a.identity)
+    let b = try #require(fixture.b.identity)
+    let key = GuestKeyStore(identity: a, owner: "erin", defaults: defaults)
+    key.save("-----BEGIN OPENSSH PRIVATE KEY-----")
+    #expect(key.saved == nil)
+    key.save(guestKey + " owner@laptop")
+    #expect(key.saved == guestKey)
+    #expect(GuestPublicKey.fingerprint(guestKey)?.hasPrefix("SHA256:") == true)
+    #expect(GuestPublicKey.fingerprint(guestKey + " comment") == GuestPublicKey.fingerprint(guestKey))
+    #expect(GuestKeyStore(identity: a, owner: "frank", defaults: defaults).saved == nil)
+    #expect(GuestKeyStore(identity: b, owner: "erin", defaults: defaults).saved == nil)
+    key.save("not a public key")
+    #expect(key.saved == guestKey)
+    key.forget()
+    #expect(key.saved == nil)
+  }
+}
+
+extension ManagedRoutingTests {
+  @Test func untypedProfileWaitsForManagedDashboardBeforeSendingGuestRequests() throws {
+    let fixture = try ManagedFixture()
+    defer { fixture.clean() }
+    var settings = fixture.model.settings
+    settings.servers[0].expectedBackend = nil
+    fixture.model.applySettings(settings)
+    let origin = try #require(fixture.model.requestOrigin)
+    #expect(fixture.model.submit(fixture.request(), origin: origin) == nil)
+    for kind in VmActionKind.allCases {
+      let request = RpcRequest.vmAction(VmActionRequest(requestId: UUID(), vmId: 9201, kind: kind))
+      #expect(fixture.model.submit(request, origin: origin) == nil)
+    }
+    #expect(fixture.model.ledger.entries.isEmpty)
+  }
+}

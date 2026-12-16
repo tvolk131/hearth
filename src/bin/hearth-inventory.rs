@@ -20,6 +20,7 @@ use serde_json::json;
 
 #[derive(Parser)]
 #[command(
+    version,
     name = "hearth-inventory",
     about = "Read-only Proxmox discovery: print the collector, validate snapshots, and import explicitly confirmed observations"
 )]

@@ -1,0 +1,48 @@
+{
+  "environment": "REPLACE_WITH_32_RANDOM_LOWERCASE_HEX_DIGITS",
+  "node": "pve1",
+  "machine_id_sha256": "REPLACE_FROM_DISCOVERY",
+  "pool": "rpool",
+  "pool_guid": "REPLACE_FROM_DISCOVERY",
+  "admin_endpoint_id": "REPLACE_WITH_ADMIN_PUBLIC_ENDPOINT_ID",
+  "network": "loopback",
+  "port": 45555,
+  "exclusive_daily_backup_window": false,
+  "admin_only_mutations": true,
+  "admin_user": "operator",
+  "owners": ["operator", "member"],
+  "admin_policy": {
+    "budget_mib": 8192,
+    "min_memory_budget_mib": 512,
+    "max_memory_budget_mib": 2048,
+    "max_cores": 2,
+    "max_vms": 1
+  },
+  "capacity_mib": 32768,
+  "min_memory_capacity_mib": 4096,
+  "memory_capacity_mib": 8192,
+  "cores_capacity": 4,
+  "limits": {
+    "disk_mib": 16384,
+    "budget_mib": 24576,
+    "min_memory_mib": 4096,
+    "memory_mib": 8192,
+    "cores": 4
+  },
+  "cpu": "host",
+  "guest_network": {
+    "bridge": "vmbr1",
+    "subnet": "192.0.2.0/24",
+    "gateway": "192.0.2.1",
+    "dns": "192.0.2.1",
+    "addresses": {"9201": "192.0.2.201", "9202": "192.0.2.202"}
+  },
+  "image": {
+    "source": "/root/hearth-input/ubuntu.qcow2",
+    "image_sha256": "REPLACE_WITH_INDEPENDENTLY_VERIFIED_SHA256",
+    "label": "Ubuntu 24.04 LTS",
+    "os_version": "24.04",
+    "default_user": "ubuntu",
+    "min_disk_mib": 4096
+  }
+}

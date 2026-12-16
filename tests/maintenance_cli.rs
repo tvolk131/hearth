@@ -257,3 +257,65 @@ fn prune_requires_an_archive_or_an_explicit_dry_run() {
         assert!(output.stdout.is_empty());
     }
 }
+
+#[test]
+fn recovery_and_simulation_cannot_skip_required_evidence() {
+    let source = [
+        "--controller-dir",
+        "/missing/controller",
+        "--helper-dir",
+        "/missing/helper",
+        "--simulated-world",
+        "/missing/world",
+    ];
+    let pins = [
+        "--expected-environment",
+        "0123456789abcdef0123456789abcdef",
+        "--expected-server",
+        "server",
+        "--expected-pool-guid",
+        "1",
+    ];
+    let snapshot = [
+        "--bundle",
+        "/missing/bundle",
+        "--restored",
+        "/missing/stage",
+        "--expected-bundle",
+        "receipt",
+    ];
+    let activation = [
+        &["activate-simulation"][..],
+        &snapshot,
+        &pins,
+        &source,
+        &["--output", "/missing/output", "--expected-admin", "admin"],
+    ]
+    .concat();
+    for args in [
+        [
+            &["recover-offline"][..],
+            &source,
+            &pins,
+            &["--output", "/missing/output"],
+        ]
+        .concat(),
+        [&["review-restore"][..], &snapshot, &pins, &source[..2]].concat(),
+        [&["review-restore"][..], &snapshot, &pins, &source[2..4]].concat(),
+        [&["review-restore"][..], &snapshot, &pins, &source[4..]].concat(),
+        [&activation[..], &["--external-effects-quiesced"]].concat(),
+        [&activation[..], &["--expected-review", "hash"]].concat(),
+        [
+            &["restore"][..],
+            &snapshot[..2],
+            &snapshot[4..],
+            &pins,
+            &["--output", "/missing/output", "--unquarantine"],
+        ]
+        .concat(),
+    ] {
+        let result = ops(&args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(result.stdout.is_empty());
+    }
+}

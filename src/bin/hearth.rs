@@ -1,69 +1,207 @@
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, IsTerminal, Read, Write},
     net::SocketAddr,
     path::PathBuf,
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use hearth::control::{
     migration::{
         AbortReceipt, AdminRequest as MigrationRequest, Grant, MAX_GRANT_SECONDS,
         Role as MigrationRole, Signed,
     },
-    protocol::{Guest, MAX_REQUEST, MAX_RESPONSE, Request, ResourcePolicy, Response, VmAction},
-    transport::{self, Descriptor, Profile, ProfileBinding},
+    protocol::{
+        Guest, MAX_REQUEST, MAX_RESPONSE, Request, ResourcePolicy, Response, VmAction,
+        device_endpoint,
+    },
+    transport::{self, ClientSession, Descriptor, ProfileBinding},
     vm_change::{EnrollmentPlan, OperationInspection, RecoveryKind},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+#[path = "hearth/output.rs"]
+mod output;
+#[path = "hearth/profiles.rs"]
+mod profiles;
+#[path = "hearth/wait.rs"]
+mod wait;
+
 #[derive(Parser)]
-#[command(about = "Authenticated client for the experimental pve-dev control daemon")]
+#[command(
+    version,
+    about = "Manage virtual machines, accounts and devices on a Hearth controller",
+    after_help = "Examples:
+  hearth identity new --path device.key
+  hearth join --identity device.key --invitation invite.json --expected-server PIN --name home
+  hearth --profile home dashboard
+  hearth --profile home vm start --vm-id 9001 --wait
+  hearth --profile home operations wait --operation-id ID
+
+Output is human-readable on a terminal and JSON in a pipe. For a retry,
+repeat the same command with the --request-id printed to stderr."
+)]
 struct Cli {
-    #[arg(long, global = true)]
+    /// Profile name in the Hearth profiles directory, or a path such as ./home.json.
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "HEARTH_PROFILE",
+        hide_env_values = true,
+        value_name = "NAME_OR_PATH"
+    )]
     profile: Option<PathBuf>,
-    #[arg(long, global = true, requires_all = ["expected_environment", "expected_device_id"])]
+    /// Emit JSON even on a terminal.
+    #[arg(long, global = true, conflicts_with = "human", help_heading = "Output")]
+    json: bool,
+    /// Render readable output even in a pipe. rpc and profile-info always emit JSON.
+    #[arg(long, global = true, help_heading = "Output")]
+    human: bool,
+    /// Follow a submitted operation or operations --operation-id until it finishes or blocks.
+    #[arg(long, global = true, help_heading = "Operation tracking")]
+    wait: bool,
+    /// Bound operation polling in seconds (default 300). Expiry leaves server work running.
+    #[arg(long, global = true, help_heading="Operation tracking", value_name="SECONDS", value_parser = clap::value_parser!(u64).range(1..=86400))]
+    timeout_seconds: Option<u64>,
+    /// Require this server endpoint ID on every connection.
+    #[arg(long, global = true, help_heading="Profile pins (supply all three)", requires_all = ["expected_environment", "expected_device_id"])]
     expected_server_id: Option<String>,
-    #[arg(long, global = true, requires_all = ["expected_server_id", "expected_device_id"])]
+    /// Require this controller environment from profile-info.
+    #[arg(long, global = true, help_heading="Profile pins (supply all three)", requires_all = ["expected_server_id", "expected_device_id"])]
     expected_environment: Option<String>,
-    #[arg(long, global = true, requires_all = ["expected_server_id", "expected_environment"])]
+    /// Require the local key to match this device endpoint ID.
+    #[arg(long, global = true, help_heading="Profile pins (supply all three)", requires_all = ["expected_server_id", "expected_environment"])]
     expected_device_id: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
 
+#[derive(Args)]
+struct RequestId {
+    /// Reuse this ID for an exact retry. Defaults to a fresh random ID printed on stderr.
+    #[arg(long, value_name = "ID")]
+    request_id: Option<String>,
+}
+
+impl RequestId {
+    fn resolve(self) -> String {
+        self.request_id.unwrap_or_else(|| {
+            // Draw a new public nonce per invocation. Never derive it from the device key.
+            let nonce = iroh::SecretKey::generate().public().to_string();
+            format!("cli-{}", &nonce[..32])
+        })
+    }
+}
+
+fn retry_id(request: &Request) -> Option<&str> {
+    match request {
+        Request::CreateUser { request_id, .. }
+        | Request::UpdateUserPolicy { request_id, .. }
+        | Request::DeleteUser { request_id, .. }
+        | Request::CreateVm { request_id, .. }
+        | Request::VmAction { request_id, .. }
+        | Request::GrowVm { request_id, .. }
+        | Request::ShrinkVm { request_id, .. }
+        | Request::FinishVmShrink { request_id, .. }
+        | Request::EnrollVm { request_id, .. }
+        | Request::RetireStorage { request_id, .. }
+        | Request::RecoverOperation { request_id, .. } => Some(request_id),
+        Request::Migration { request } => match request.as_ref() {
+            MigrationRequest::Plan { request_id, .. }
+            | MigrationRequest::Renew { request_id, .. } => Some(request_id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Create a private device key or show its public endpoint ID.
     Identity {
         #[command(subcommand)]
         command: IdentityCommand,
     },
+    /// Create a profile from a trusted server descriptor and a local identity.
     Profile {
+        /// Private key file created with identity new.
         #[arg(long)]
         identity: PathBuf,
+        /// Public server descriptor file.
         #[arg(long)]
         server: PathBuf,
+        /// Full server endpoint ID verified through a separate trusted channel.
         #[arg(long)]
         expected_server: String,
-        #[arg(long)]
-        output: PathBuf,
+        #[command(flatten)]
+        destination: profiles::Destination,
+        /// Override the connection route with this IP address and port.
         #[arg(long)]
         direct_address: Option<SocketAddr>,
     },
+    /// List local profile names without connecting.
+    Profiles,
+    /// Enroll a public device and export a device-bound invitation (admin).
+    Invite {
+        /// Existing account that owns the device.
+        #[arg(long)]
+        user_id: String,
+        /// Public ID from the recipient's identity new or identity show.
+        #[arg(long, value_parser = device_endpoint)]
+        endpoint_id: iroh::EndpointId,
+        /// Device description for the administrator's devices list.
+        #[arg(long)]
+        label: String,
+        /// Create a new invitation file containing only public information.
+        #[arg(long)]
+        output: PathBuf,
+        /// Use this IP and port in the recipient's invitation only.
+        #[arg(long)]
+        direct_address: Option<SocketAddr>,
+    },
+    /// Check an invitation against a trusted server and the local device, then save a profile.
+    Join {
+        /// Private key for the device the administrator enrolled.
+        #[arg(long)]
+        identity: PathBuf,
+        /// Invitation file received from your administrator.
+        #[arg(long)]
+        invitation: PathBuf,
+        /// Connect to this IP and port and use them in the saved profile.
+        #[arg(long)]
+        direct_address: Option<SocketAddr>,
+        /// Full server endpoint ID verified through a separate trusted channel.
+        #[arg(long)]
+        expected_server: String,
+        #[command(flatten)]
+        destination: profiles::Destination,
+    },
+    /// Write a shell completion script to stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Read one typed JSON request on stdin and write the unchanged JSON response.
     Rpc,
     /// Inspect the public identities in a local profile without connecting.
     ProfileInfo,
+    /// Show your account, budget, machines and recent operations.
     Dashboard,
+    /// Show the account authenticated by this device.
     Whoami,
+    /// Show storage, memory and CPU usage.
     Budget,
+    /// List available guest image digests.
     Images,
     /// Administrator-approved bootable image catalog with login defaults.
     ImageCatalog,
+    /// Create a member and reserve their resource budget (admin).
     CreateUser {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         user_id: String,
         #[arg(long)]
@@ -77,9 +215,10 @@ enum Commands {
         #[arg(long, default_value = "4")]
         max_vms: u16,
     },
+    /// Replace a member's resource limits at a specific policy revision (admin).
     UpdateUserPolicy {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         user_id: String,
         #[arg(long)]
@@ -95,14 +234,21 @@ enum Commands {
         #[arg(long)]
         max_vms: u16,
     },
+    /// Retire an empty member account and revoke all its devices (admin).
     DeleteUser {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         user_id: String,
         #[arg(long)]
         expected_revision: u64,
+        /// Acknowledge permanent account deletion and device revocation.
+        #[arg(long, alias = "confirm-delete-user")]
+        confirm_delete: bool,
     },
+    /// List enrolled devices, including revoked ones (admin).
+    Devices,
+    /// Associate a device's public endpoint ID with an existing user (admin).
     EnrollDevice {
         #[arg(long)]
         user_id: String,
@@ -111,16 +257,20 @@ enum Commands {
         #[arg(long)]
         label: String,
     },
+    /// Permanently revoke access for a device (admin).
     RevokeDevice {
         #[arg(long)]
         endpoint_id: String,
+        /// Acknowledge permanent revocation of this device key.
+        #[arg(long)]
+        confirm_revoke: bool,
     },
+    /// List, create, resize and operate virtual machines.
     Vm {
         #[command(subcommand)]
         command: VmCommand,
     },
-    /// List operations (all of them by default, as one array), show one, or
-    /// inspect and recover a blocked one.
+    /// List operations, follow progress, or inspect and recover a blocked operation.
     Operations {
         #[arg(long)]
         operation_id: Option<String>,
@@ -157,10 +307,12 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum IdentityCommand {
+    /// Create a new private key (mode 0600) and show its public ID.
     New {
         #[arg(long)]
         path: PathBuf,
     },
+    /// Read an existing private key and show only its public ID.
     Show {
         #[arg(long)]
         path: PathBuf,
@@ -169,6 +321,7 @@ enum IdentityCommand {
 
 #[derive(Subcommand)]
 enum VmCommand {
+    /// Show visible VMs and their last verified states.
     List,
     /// Estimate a lab shrink's admission/workspace requirements (no disk writes).
     ShrinkPlan {
@@ -181,8 +334,8 @@ enum VmCommand {
     },
     /// Prepare a smaller disk for a stopped ext4/GPT lab guest; retain recovery.
     Shrink {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
         #[arg(long)]
@@ -205,8 +358,8 @@ enum VmCommand {
     },
     /// Expand a stopped disk using the expected current size and selected root.
     Grow {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
         #[arg(long)]
@@ -227,8 +380,8 @@ enum VmCommand {
     },
     /// Enroll only the VM/owner recorded in a reviewed eligible plan JSON file.
     Enroll {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         plan: PathBuf,
         #[arg(long)]
@@ -236,8 +389,8 @@ enum VmCommand {
     },
     /// Remove retained recovery only after boot/data verification and shutdown.
     FinishShrink {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
         #[arg(long)]
@@ -247,9 +400,10 @@ enum VmCommand {
         #[arg(long)]
         confirm_delete_recovery: bool,
     },
+    /// Create a stopped VM. Supply both image and public key to provision a guest.
     Create {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         name: String,
         #[arg(long, default_value = "32")]
@@ -267,32 +421,39 @@ enum VmCommand {
         #[arg(long, requires = "guest_image_sha256")]
         ssh_public_key_file: Option<PathBuf>,
     },
+    /// Power on a stopped VM.
     Start {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
     },
+    /// Request a graceful guest shutdown.
     Shutdown {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
     },
+    /// Force power off without a graceful shutdown. Unsaved data can be lost.
     Stop {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
+        /// Acknowledge the risk of data loss. Prefer vm shutdown when possible.
+        #[arg(long, alias = "confirm-hard-stop")]
+        confirm_stop: bool,
     },
+    /// Permanently delete a VM and its disks.
     Delete {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
         #[arg(
             long,
-            help = "Explicitly acknowledge deletion of this lab VM and its disks"
+            help = "Explicitly acknowledge deletion of this VM and its disks"
         )]
         confirm_delete: bool,
         /// After a verified delete of an adopted VM, also retire its storage
@@ -303,8 +464,8 @@ enum VmCommand {
     /// Remove the leftover dataset and Proxmox storage entry of an adopted VM
     /// that was already deleted (administrator only; frees its reservation).
     RetireStorage {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
         #[arg(
@@ -322,6 +483,11 @@ enum VmCommand {
 
 #[derive(Subcommand)]
 enum OperationsCommand {
+    /// Follow an existing operation until verified, blocked, cancelled or failed.
+    Wait {
+        #[arg(long)]
+        operation_id: String,
+    },
     /// Inspect fresh evidence and available recovery actions without effects.
     Inspect {
         #[arg(long)]
@@ -329,8 +495,8 @@ enum OperationsCommand {
     },
     /// Apply one action enumerated by a reviewed inspection JSON file.
     Recover {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         inspection: PathBuf,
         #[arg(long, value_enum)]
@@ -368,8 +534,8 @@ enum MigrationCommand {
     Describe,
     /// Record source authorization for an exact target. This holds resources; it does not start copying.
     Plan {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         vm_id: u16,
         #[arg(long, alias = "destination-descriptor")]
@@ -396,7 +562,9 @@ enum MigrationCommand {
         #[arg(long)]
         destination_grant: PathBuf,
     },
+    /// List migration records visible on this controller.
     List,
+    /// Show the current migration phase and evidence.
     Status {
         #[arg(long)]
         migration_id: String,
@@ -422,8 +590,8 @@ enum MigrationCommand {
     },
     /// Renew pre-commit authority for the same immutable plan. At destination, supply the renewed source grant.
     Renew {
-        #[arg(long)]
-        request_id: String,
+        #[command(flatten)]
+        request_id: RequestId,
         #[arg(long)]
         migration_id: String,
         #[arg(long, default_value_t = 14400, value_parser = clap::value_parser!(u64).range(1..=MAX_GRANT_SECONDS))]
@@ -525,7 +693,7 @@ fn migration_request(command: MigrationCommand) -> Result<MigrationRequest> {
                 "unsupported reviewed descriptor schema"
             );
             MigrationRequest::Plan {
-                request_id,
+                request_id: request_id.resolve(),
                 vm_id,
                 destination,
                 target_owner,
@@ -607,7 +775,7 @@ fn migration_request(command: MigrationCommand) -> Result<MigrationRequest> {
                 "migration ID differs from the reviewed renewal grant"
             );
             MigrationRequest::Renew {
-                request_id,
+                request_id: request_id.resolve(),
                 migration_id,
                 expires_in_seconds,
                 source_grant,
@@ -631,6 +799,7 @@ fn controller_request(command: Commands) -> Result<Request> {
         Commands::Budget => Request::Budget {},
         Commands::Images => Request::ListImages {},
         Commands::ImageCatalog => Request::ListImageCatalog {},
+        Commands::Devices => Request::ListDevices {},
         Commands::CreateUser {
             request_id,
             user_id,
@@ -640,7 +809,7 @@ fn controller_request(command: Commands) -> Result<Request> {
             max_cores,
             max_vms,
         } => Request::CreateUser {
-            request_id,
+            request_id: request_id.resolve(),
             user_id,
             budget_mib,
             min_memory_budget_mib,
@@ -658,7 +827,7 @@ fn controller_request(command: Commands) -> Result<Request> {
             max_cores,
             max_vms,
         } => Request::UpdateUserPolicy {
-            request_id,
+            request_id: request_id.resolve(),
             user_id,
             expected_revision,
             policy: ResourcePolicy {
@@ -673,11 +842,18 @@ fn controller_request(command: Commands) -> Result<Request> {
             request_id,
             user_id,
             expected_revision,
-        } => Request::DeleteUser {
-            request_id,
-            user_id,
-            expected_revision,
-        },
+            confirm_delete,
+        } => {
+            ensure!(
+                confirm_delete,
+                "account deletion revokes every device and requires --confirm-delete; no request was sent"
+            );
+            Request::DeleteUser {
+                request_id: request_id.resolve(),
+                user_id,
+                expected_revision,
+            }
+        }
         Commands::EnrollDevice {
             user_id,
             endpoint_id,
@@ -687,7 +863,20 @@ fn controller_request(command: Commands) -> Result<Request> {
             endpoint_id,
             label,
         },
-        Commands::RevokeDevice { endpoint_id } => Request::RevokeDevice { endpoint_id },
+        Commands::RevokeDevice {
+            endpoint_id,
+            confirm_revoke,
+        } => {
+            ensure!(
+                confirm_revoke,
+                "permanent device revocation requires --confirm-revoke; no request was sent"
+            );
+            Request::RevokeDevice {
+                endpoint_id: device_endpoint(&endpoint_id)
+                    .map_err(anyhow::Error::msg)?
+                    .to_string(),
+            }
+        }
         Commands::Audit { limit, cursor, .. } => Request::ListAudit { cursor, limit },
         Commands::Operations {
             operation_id,
@@ -709,6 +898,9 @@ fn controller_request(command: Commands) -> Result<Request> {
                 "paging options apply only to listing operations"
             );
             match command {
+                Some(OperationsCommand::Wait { operation_id }) => {
+                    Request::GetOperation { operation_id }
+                }
                 Some(OperationsCommand::Inspect { operation_id }) => {
                     Request::InspectOperation { operation_id }
                 }
@@ -731,7 +923,7 @@ fn controller_request(command: Commands) -> Result<Request> {
                         "reviewed inspection does not authorize this recovery action"
                     );
                     Request::RecoverOperation {
-                        request_id,
+                        request_id: request_id.resolve(),
                         operation_id: inspection.operation.operation_id,
                         inspection_id: inspection.inspection_id,
                         kind,
@@ -775,7 +967,7 @@ fn controller_request(command: Commands) -> Result<Request> {
                     "disk shrink requires --confirm-downtime; no request was sent"
                 );
                 Request::ShrinkVm {
-                    request_id,
+                    request_id: request_id.resolve(),
                     vm_id,
                     expected_disk_mib,
                     target_disk_mib,
@@ -805,7 +997,7 @@ fn controller_request(command: Commands) -> Result<Request> {
                     "disk growth requires --confirm-downtime; no request was sent"
                 );
                 Request::GrowVm {
-                    request_id,
+                    request_id: request_id.resolve(),
                     vm_id,
                     expected_disk_mib,
                     target_disk_mib,
@@ -831,7 +1023,7 @@ fn controller_request(command: Commands) -> Result<Request> {
                     "reviewed enrollment plan is not eligible"
                 );
                 Request::EnrollVm {
-                    request_id,
+                    request_id: request_id.resolve(),
                     plan_id: plan.plan_id,
                     vm_id: plan.vm.vm_id,
                     owner: plan.vm.owner,
@@ -850,7 +1042,7 @@ fn controller_request(command: Commands) -> Result<Request> {
                     "finishing shrink requires --confirm-guest-verified and --confirm-delete-recovery; no request was sent"
                 );
                 Request::FinishVmShrink {
-                    request_id,
+                    request_id: request_id.resolve(),
                     vm_id,
                     preparation_id,
                     confirm_guest_verified,
@@ -868,7 +1060,7 @@ fn controller_request(command: Commands) -> Result<Request> {
                 guest_image_sha256,
                 ssh_public_key_file,
             } => Request::CreateVm {
-                request_id,
+                request_id: request_id.resolve(),
                 name,
                 disk_mib,
                 memory_mib,
@@ -887,23 +1079,33 @@ fn controller_request(command: Commands) -> Result<Request> {
                 },
             },
             VmCommand::Start { request_id, vm_id } => Request::VmAction {
-                request_id,
+                request_id: request_id.resolve(),
                 vm_id,
                 kind: VmAction::Start,
                 retire_storage: false,
             },
             VmCommand::Shutdown { request_id, vm_id } => Request::VmAction {
-                request_id,
+                request_id: request_id.resolve(),
                 vm_id,
                 kind: VmAction::Shutdown,
                 retire_storage: false,
             },
-            VmCommand::Stop { request_id, vm_id } => Request::VmAction {
+            VmCommand::Stop {
                 request_id,
                 vm_id,
-                kind: VmAction::Stop,
-                retire_storage: false,
-            },
+                confirm_stop,
+            } => {
+                ensure!(
+                    confirm_stop,
+                    "forced power off risks data loss and requires --confirm-stop; consider vm shutdown instead. No request was sent"
+                );
+                Request::VmAction {
+                    request_id: request_id.resolve(),
+                    vm_id,
+                    kind: VmAction::Stop,
+                    retire_storage: false,
+                }
+            }
             VmCommand::Delete {
                 request_id,
                 vm_id,
@@ -915,7 +1117,7 @@ fn controller_request(command: Commands) -> Result<Request> {
                     "deletion requires --confirm-delete; no request was sent"
                 );
                 Request::VmAction {
-                    request_id,
+                    request_id: request_id.resolve(),
                     vm_id,
                     kind: VmAction::Delete,
                     retire_storage,
@@ -932,15 +1134,21 @@ fn controller_request(command: Commands) -> Result<Request> {
                     "storage retirement requires --confirm-retire-storage; no request was sent"
                 );
                 Request::RetireStorage {
-                    request_id,
+                    request_id: request_id.resolve(),
                     vm_id,
                     dataset,
                     confirm_retire_storage,
                 }
             }
         },
-        Commands::Identity { .. } | Commands::Profile { .. } | Commands::ProfileInfo => {
-            anyhow::bail!("local profile/identity commands are not controller requests")
+        Commands::Identity { .. }
+        | Commands::Profile { .. }
+        | Commands::ProfileInfo
+        | Commands::Profiles
+        | Commands::Completions { .. }
+        | Commands::Join { .. }
+        | Commands::Invite { .. } => {
+            anyhow::bail!("this command does not translate to a single controller request")
         }
     };
     ensure!(
@@ -972,8 +1180,7 @@ fn rejected(response: &Response, code: &str, message: &str) -> bool {
 async fn collect_pages(
     listing: Listing,
     first: Response,
-    profile: &Profile,
-    expected: Option<&ProfileBinding>,
+    client: &ClientSession,
 ) -> Result<Response> {
     let mut response = first;
     let mut items = Vec::new();
@@ -1013,66 +1220,130 @@ async fn collect_pages(
                 limit: Some(PAGE_ALL),
             },
         };
-        response = transport::rpc_bound(profile, request, expected).await?;
+        response = client.request(request).await?;
     }
     Ok(Response::from_result(Ok(Value::Array(items))))
 }
 
 async fn run() -> Result<bool> {
     let cli = Cli::parse();
+    let rpc = matches!(cli.command, Commands::Rpc);
+    let human = !rpc && !cli.json && (cli.human || io::stdout().is_terminal());
+    let follow = cli.wait
+        || matches!(
+            cli.command,
+            Commands::Operations {
+                command: Some(OperationsCommand::Wait { .. }),
+                ..
+            }
+        );
+    ensure!(
+        follow || cli.timeout_seconds.is_none(),
+        "--timeout-seconds requires --wait or operations wait"
+    );
+    ensure!(
+        !follow
+            || matches!(
+                cli.command,
+                Commands::CreateUser { .. }
+                    | Commands::DeleteUser { .. }
+                    | Commands::UpdateUserPolicy { .. }
+                    | Commands::Operations { .. }
+                    | Commands::Vm { .. }
+            ),
+        "--wait requires an operation submission or operations --operation-id"
+    );
+
+    let expected = match (
+        cli.expected_server_id,
+        cli.expected_environment,
+        cli.expected_device_id,
+    ) {
+        (Some(server_id), Some(environment), Some(device_id)) => Some(ProfileBinding {
+            server_id,
+            environment,
+            device_id,
+        }),
+        (None, None, None) => None,
+        _ => anyhow::bail!("all three expected identity fields are required together"),
+    };
+    let load_profile = || profiles::load(cli.profile.as_deref());
     let listing;
     let request = match cli.command {
+        Commands::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "hearth", &mut io::stdout());
+            return Ok(true);
+        }
+        Commands::Profiles => return output::local(human, &profiles::list()?),
         Commands::ProfileInfo => {
-            let path = cli
-                .profile
-                .context("--profile is required for profile-info")?;
-            let profile: Profile = serde_json::from_slice(&fs::read(path)?)?;
-            println!(
-                "{}",
-                serde_json::to_string(&transport::profile_binding(&profile)?)?
-            );
+            let binding = transport::profile_binding(&load_profile()?)?;
+            writeln!(io::stdout().lock(), "{}", serde_json::to_string(&binding)?)?;
             return Ok(true);
         }
         Commands::Identity { command } => {
             let key = match command {
-                IdentityCommand::New { path } => transport::generate_identity(&path)?,
+                IdentityCommand::New { path } => {
+                    transport::generate_identity(&profiles::file_path(&path))?
+                }
                 IdentityCommand::Show { path } => transport::load_identity(&path)?,
             };
-            println!(
-                "{}",
-                serde_json::json!({"endpoint_id":key.public().to_string()})
+            return output::local(
+                human,
+                &serde_json::json!({"endpoint_id":key.public().to_string()}),
             );
-            return Ok(true);
         }
         Commands::Profile {
             identity,
             server,
             expected_server,
+            destination,
+            direct_address,
+        } => {
+            let value = profiles::profile(
+                &identity,
+                &server,
+                &expected_server,
+                destination,
+                direct_address,
+            )?;
+            return output::local(human, &value);
+        }
+        Commands::Invite {
+            user_id,
+            endpoint_id,
+            label,
             output,
             direct_address,
         } => {
-            let identity = identity.canonicalize()?;
-            transport::load_identity(&identity)?;
-            let mut server: Descriptor = serde_json::from_slice(&fs::read(server)?)?;
-            ensure!(
-                server.schema == 1
-                    && server.endpoint.id == expected_server.parse::<iroh::EndpointId>()?,
-                "server identity does not match the explicitly trusted endpoint"
-            );
-            if let Some(address) = direct_address {
-                server.endpoint = iroh::EndpointAddr::new(server.endpoint.id).with_ip_addr(address);
-            }
-            let profile = Profile {
-                schema: 1,
-                identity,
-                server,
-            };
-            transport::write_new(&output, &serde_json::to_vec_pretty(&profile)?)?;
-            println!(
-                "{}",
-                serde_json::json!({"profile":output,"server_id":profile.server.endpoint.id.to_string(),"environment":profile.server.environment})
-            );
-            return Ok(true);
+            let response = profiles::invite(
+                &load_profile()?,
+                expected.as_ref(),
+                user_id,
+                endpoint_id,
+                label,
+                &output,
+                direct_address,
+            )
+            .await?;
+            return output::onboarding(human, response);
+        }
+        Commands::Join {
+            identity,
+            invitation,
+            expected_server,
+            destination,
+            direct_address,
+        } => {
+            let response = profiles::join(
+                &identity,
+                &invitation,
+                &expected_server,
+                expected.as_ref(),
+                destination,
+                direct_address,
+            )
+            .await?;
+            return output::onboarding(human, response);
         }
         command => {
             listing = match &command {
@@ -1089,64 +1360,66 @@ async fn run() -> Result<bool> {
             controller_request(command)?
         }
     };
-    let path = cli
-        .profile
-        .context("--profile is required for controller requests")?;
-    let profile: Profile = serde_json::from_slice(&fs::read(path)?)?;
-    let expected = match (
-        cli.expected_server_id,
-        cli.expected_environment,
-        cli.expected_device_id,
-    ) {
-        (Some(server_id), Some(environment), Some(device_id)) => Some(ProfileBinding {
-            server_id,
-            environment,
-            device_id,
-        }),
-        (None, None, None) => None,
-        _ => anyhow::bail!("all three expected identity fields are required together"),
-    };
-    let mut response = transport::rpc_bound(&profile, request, expected.as_ref()).await?;
+    let id = retry_id(&request);
+    ensure!(
+        !follow || id.is_some() || matches!(request, Request::GetOperation { .. }),
+        "--wait requires an operation submission or operations --operation-id"
+    );
+    if !rpc && let Some(id) = id {
+        ensure!(
+            !id.is_empty()
+                && id.len() <= 96
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+            "--request-id must contain 1 to 96 ASCII letters, digits, hyphens or underscores"
+        );
+    }
+    let profile = load_profile()?;
+    let client = ClientSession::open(&profile, expected.as_ref()).await?;
+    if !rpc && let Some(id) = id {
+        // Only announce a retry ID after validating this exact client and key.
+        let mut stderr = io::stderr().lock();
+        writeln!(stderr, "request_id: {id}")?;
+        stderr.flush()?;
+    }
+    if follow {
+        let result =
+            wait::follow(&client, request, cli.timeout_seconds.unwrap_or(300), human).await;
+        client.close().await;
+        let response = result?;
+        let verified = response
+            .result
+            .as_ref()
+            .is_some_and(|op| op["status"] == "verified");
+        return Ok(output::response(human, &response)? && verified);
+    }
+    let result = list_or_submit(&client, request, listing).await;
+    client.close().await;
+    output::response(human, &result?)
+}
+
+async fn list_or_submit(
+    client: &ClientSession,
+    request: Request,
+    listing: Option<(Listing, bool)>,
+) -> Result<Response> {
+    let response = client.request(request).await?;
     match listing {
-        // An unpaged listing that outgrew one response, or an explicit --all:
-        // collect every page into the same single-array result.
         Some((Listing::Operations, false))
             if rejected(&response, "unavailable", "exceeds protocol limit") =>
         {
-            let first = transport::rpc_bound(
-                &profile,
-                Request::ListOperations {
+            let first = client
+                .request(Request::ListOperations {
                     cursor: None,
                     limit: Some(PAGE_ALL),
-                },
-                expected.as_ref(),
-            )
-            .await?;
-            response =
-                collect_pages(Listing::Operations, first, &profile, expected.as_ref()).await?;
+                })
+                .await?;
+            collect_pages(Listing::Operations, first, client).await
         }
-        // A controller that predates paging rejects the paged form; its
-        // unpaged listing is then the whole history.
-        Some((Listing::Operations, true))
-            if rejected(&response, "invalid", "malformed or unsupported") =>
-        {
-            response = transport::rpc_bound(
-                &profile,
-                Request::ListOperations {
-                    cursor: None,
-                    limit: None,
-                },
-                expected.as_ref(),
-            )
-            .await?;
-        }
-        Some((listing, true)) => {
-            response = collect_pages(listing, response, &profile, expected.as_ref()).await?;
-        }
-        _ => {}
+        Some((listing, true)) => collect_pages(listing, response, client).await,
+        _ => Ok(response),
     }
-    println!("{}", serde_json::to_string_pretty(&response)?);
-    Ok(response.ok)
 }
 
 #[tokio::main]

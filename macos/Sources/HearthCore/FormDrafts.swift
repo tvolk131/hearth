@@ -17,8 +17,8 @@ public enum DraftValidation {
     }
 
     public static func isValidVmName(_ name: String) -> Bool {
-        guard (1...63).contains(name.count), let first = name.first, let last = name.last else { return false }
-        guard first.isASCII, first.isLowercase || first.isNumber else { return false }
+        guard (1...48).contains(name.count), let first = name.first, let last = name.last else { return false }
+        guard first.isASCII, first.isLowercase else { return false }
         guard last != "-" else { return false }
         return name.allSatisfy { $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }
     }
@@ -43,15 +43,23 @@ public struct CreateVmDraft: Hashable, Sendable {
 
     public init() {}
 
+    /// Controller estimate: root disk, cloud-init and the larger of 8 MiB or 5% overhead.
+    public var estimatedDiskChargeMib: UInt64? {
+        guard let disk = UInt64(diskMib.trimmingCharacters(in: .whitespaces)), disk > 0 else { return nil }
+        let overhead = max(8, disk / 20 + (disk % 20 == 0 ? 0 : 1))
+        let (charge, overflow) = disk.addingReportingOverflow(4 + overhead)
+        return overflow ? nil : charge
+    }
+
     public func build(requestId: UUID, allowOwner: Bool, requireGuest: Bool = false, catalog: ImageCatalog? = nil) -> Result<RpcRequest, DraftIssues> {
         var issues: [String] = []
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
         if !DraftValidation.isValidVmName(trimmedName) {
-            issues.append("Name must be 1–63 lowercase letters, digits, or hyphens, and cannot end with a hyphen.")
+            issues.append("Use 1–48 lowercase letters, digits or hyphens. Start with a letter and end with a letter or digit.")
         }
-        let disk = DraftValidation.unsigned(diskMib, field: "Disk", as: UInt64.self, issues: &issues)
-        let memory = DraftValidation.unsigned(memoryMib, field: "Memory", as: UInt64.self, issues: &issues)
-        let minMemory = DraftValidation.unsigned(minMemoryMib, field: "Minimum memory", as: UInt64.self, issues: &issues)
+        let disk = DraftValidation.unsigned(diskMib, field: "Disk", as: UInt64.self, minimum: 16, issues: &issues)
+        let memory = DraftValidation.unsigned(memoryMib, field: "Memory", as: UInt64.self, minimum: 128, issues: &issues)
+        let minMemory = DraftValidation.unsigned(minMemoryMib, field: "Minimum memory", as: UInt64.self, minimum: 128, issues: &issues)
         let coreCount = DraftValidation.unsigned(cores, field: "Cores", as: UInt16.self, issues: &issues)
         if let memory, let minMemory, minMemory > memory {
             issues.append("Minimum memory cannot exceed memory.")

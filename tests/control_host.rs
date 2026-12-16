@@ -1505,3 +1505,362 @@ fn job_fingerprint_is_canonical_and_versioned() {
         format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&canonical))
     );
 }
+
+// These tests hold the simulated task itself open so that the journal proves
+// which attempts did (and did not) start while a receipt was outstanding.
+mod parallel {
+    use super::*;
+    use hearth::control::migration::HostMigrationRequest;
+    use serde_json::json;
+    use tokio::time::{sleep, timeout};
+
+    fn vm_job(id: &str, kind: &str, owner: &str, vm_id: u16) -> Job {
+        job(
+            id,
+            kind,
+            &user(owner, 128),
+            Some(machine(vm_id, owner, &format!("vm-{vm_id}"), 32)),
+        )
+    }
+
+    async fn setup(lab: &Lab, vms: &[(&str, u16)]) -> Arc<Host> {
+        let mut config = lab.config();
+        config.task_timeout = Duration::from_secs(30);
+        let host = Arc::new(Host::open(config).await.unwrap());
+        for &(owner, vm_id) in vms {
+            // Repeated owners deliberately resubmit the same immutable job.
+            host.submit(job(
+                &format!("u-{owner}"),
+                "ensure_user",
+                &user(owner, 128),
+                None,
+            ))
+            .unwrap();
+            host.submit(vm_job(&format!("create-{vm_id}"), "create", owner, vm_id))
+                .unwrap();
+        }
+        host.run_pending().await.unwrap();
+        assert!(
+            host.journal()
+                .unwrap()
+                .jobs
+                .values()
+                .all(|j| j.status == OperationStatus::Verified)
+        );
+        lab.edit(|world| world.stall_tasks = true);
+        host
+    }
+
+    fn run(host: &Arc<Host>) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        let host = host.clone();
+        tokio::spawn(async move { host.run_pending().await })
+    }
+
+    async fn receipt(host: &Host, id: &str) -> String {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let journal = host.journal().unwrap();
+                let job = &journal.jobs[id];
+                if let Some(upid) = job.steps.iter().find_map(|s| s.upid.clone()) {
+                    return upid;
+                }
+                assert_ne!(job.status, OperationStatus::Blocked, "{job:?}");
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no receipt for {id}"))
+    }
+
+    fn finish(lab: &Lab, upid: &str) {
+        lab.edit(|world| {
+            *world.tasks.get_mut(upid).unwrap() = json!({"status":"stopped","exitstatus":"OK"});
+        });
+    }
+
+    async fn wait_verified(host: &Host, id: &str) {
+        timeout(Duration::from_secs(5), async {
+            while status(host, id).await.status != OperationStatus::Verified {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not finish"));
+    }
+
+    fn untouched(host: &Host, ids: &[&str]) {
+        let journal = host.journal().unwrap();
+        for &id in ids {
+            let job = &journal.jobs[id];
+            assert_eq!(job.status, OperationStatus::Queued, "{job:?}");
+            assert_eq!(job.attempts, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn racing_submissions_share_only_an_identical_committed_payload() {
+        let lab = Lab::new();
+        let host = lab.open().await;
+        let gate = std::sync::Barrier::new(4);
+        let outcomes = std::thread::scope(|scope| {
+            let calls = ["alice", "bob", "alice", "bob"].map(|owner| {
+                let gate = &gate;
+                let host = &host;
+                scope.spawn(move || {
+                    let job = job("shared", "ensure_user", &user(owner, 128), None);
+                    gate.wait();
+                    (owner, host.submit(job))
+                })
+            });
+            calls.map(|call| call.join().unwrap())
+        });
+        let journal = host.journal().unwrap();
+        assert_eq!(journal.sequence, 1);
+        assert_eq!(journal.jobs.len(), 1);
+        let accepted = &journal.jobs["shared"].job.owner.user_id;
+        let queued = status(&host, "shared").await;
+        for (owner, result) in outcomes {
+            if owner == accepted {
+                assert_eq!(result.unwrap(), queued);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("different payload")
+                );
+            }
+        }
+        host.run_pending().await.unwrap();
+        let completed = status(&host, "shared").await;
+        assert_eq!(completed.status, OperationStatus::Verified);
+        let repeated = host.submit(journal.jobs["shared"].job.clone()).unwrap();
+        assert_eq!(repeated, completed);
+        assert_eq!(host.journal().unwrap().jobs["shared"].attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn later_submissions_fill_free_slots_but_never_share_an_owner_or_vm() {
+        let lab = Lab::new();
+        let host = setup(
+            &lab,
+            &[
+                ("alice", 9001),
+                ("alice", 9002),
+                ("bob", 9003),
+                ("carol", 9004),
+            ],
+        )
+        .await;
+        host.submit(vm_job("first", "start", "alice", 9001))
+            .unwrap();
+        let runner = run(&host);
+        let first = receipt(&host, "first").await;
+        let duplicate = run(&host);
+        host.submit(vm_job("same-owner", "start", "alice", 9002))
+            .unwrap();
+        // A conflicting owner must wait for the VM even before admission
+        // rejects its unsupported claim to that VM.
+        host.submit(vm_job("same-vm", "start", "eve", 9001))
+            .unwrap();
+        host.submit(vm_job("second", "start", "bob", 9003)).unwrap();
+        host.submit(vm_job("third", "start", "carol", 9004))
+            .unwrap();
+
+        let second = receipt(&host, "second").await;
+        untouched(&host, &["same-owner", "same-vm", "third"]);
+        finish(&lab, &second);
+        let third = receipt(&host, "third").await;
+        assert_eq!(
+            status(&host, "second").await.status,
+            OperationStatus::Verified
+        );
+        assert_eq!(host.journal().unwrap().jobs["first"].attempts, 1);
+        untouched(&host, &["same-owner", "same-vm"]);
+        finish(&lab, &third);
+        lab.edit(|world| world.stall_tasks = false);
+        finish(&lab, &first);
+        runner.await.unwrap().unwrap();
+        duplicate.await.unwrap().unwrap();
+        let journal = host.journal().unwrap();
+        assert_eq!(journal.jobs["same-vm"].status, OperationStatus::Blocked);
+        for id in ["first", "second", "third", "same-owner"] {
+            assert_eq!(journal.jobs[id].status, OperationStatus::Verified);
+            assert_eq!(journal.jobs[id].attempts, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_due_retry_wakes_while_another_owner_waits_and_keeps_its_place() {
+        let lab = Lab::new();
+        let host = setup(&lab, &[("alice", 9001), ("bob", 9002)]).await;
+        lab.edit(|world| world.api_read_failures = 1);
+        host.submit(vm_job("retry", "start", "alice", 9001))
+            .unwrap();
+        host.run_pending().await.unwrap();
+        assert!(host.journal().unwrap().jobs["retry"].retry.is_some());
+        host.submit(vm_job("later", "shutdown", "alice", 9001))
+            .unwrap();
+        host.submit(vm_job("other", "start", "bob", 9002)).unwrap();
+        let runner = run(&host);
+        let other = receipt(&host, "other").await;
+        untouched(&host, &["later"]);
+        let retried = receipt(&host, "retry").await;
+        assert_eq!(host.journal().unwrap().jobs["retry"].attempts, 2);
+        untouched(&host, &["later"]);
+        finish(&lab, &retried);
+        let later = receipt(&host, "later").await;
+        assert_eq!(
+            status(&host, "retry").await.status,
+            OperationStatus::Verified
+        );
+        assert_eq!(
+            status(&host, "other").await.status,
+            OperationStatus::Running
+        );
+        finish(&lab, &later);
+        finish(&lab, &other);
+        runner.await.unwrap().unwrap();
+        assert_eq!(
+            status(&host, "later").await.status,
+            OperationStatus::Verified
+        );
+        assert!(!lab.snapshot().vms[&9001].running);
+    }
+
+    #[tokio::test]
+    async fn global_jobs_drain_older_work_and_hold_back_later_lifecycle_jobs() {
+        let lab = Lab::new();
+        let host = setup(&lab, &[("alice", 9001), ("bob", 9002), ("carol", 9003)]).await;
+        host.submit(vm_job("first", "start", "alice", 9001))
+            .unwrap();
+        host.submit(vm_job("allocation", "create", "bob", 9004))
+            .unwrap();
+        host.submit(vm_job("later", "start", "carol", 9003))
+            .unwrap();
+        let runner = run(&host);
+        let first = receipt(&host, "first").await;
+        untouched(&host, &["allocation", "later"]);
+        let error = host
+            .handle(HostRequest::InspectOperation {
+                environment: ENV.into(),
+                operation_id: "first".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("helper is busy"));
+        finish(&lab, &first);
+        let allocation = receipt(&host, "allocation").await;
+        assert_eq!(
+            status(&host, "first").await.status,
+            OperationStatus::Verified
+        );
+        untouched(&host, &["later"]);
+        lab.edit(|world| world.stall_tasks = false);
+        finish(&lab, &allocation);
+        runner.await.unwrap().unwrap();
+        for id in ["allocation", "later"] {
+            assert_eq!(status(&host, id).await.status, OperationStatus::Verified);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_both_tasks_and_excludes_migration_effects() {
+        let lab = Lab::new();
+        let host = setup(&lab, &[("alice", 9001), ("bob", 9002), ("carol", 9003)]).await;
+        for (owner, vm) in [("alice", 9001), ("bob", 9002), ("carol", 9003)] {
+            host.submit(vm_job(owner, "start", owner, vm)).unwrap();
+        }
+        let runner = run(&host);
+        let first = receipt(&host, "alice").await;
+        let second = receipt(&host, "bob").await;
+        let migration = host.handle(HostRequest::Migration {
+            environment: ENV.into(),
+            request: Box::new(HostMigrationRequest::Fence {
+                migration_id: "m-unknown".into(),
+            }),
+        });
+        tokio::pin!(migration);
+        assert!(
+            timeout(Duration::from_millis(30), &mut migration)
+                .await
+                .is_err()
+        );
+        host.request_shutdown();
+        finish(&lab, &first);
+        wait_verified(&host, "alice").await;
+        assert!(!runner.is_finished());
+        assert!(
+            timeout(Duration::from_millis(30), &mut migration)
+                .await
+                .is_err()
+        );
+        untouched(&host, &["carol"]);
+        finish(&lab, &second);
+        runner.await.unwrap().unwrap();
+        assert!(
+            migration
+                .await
+                .unwrap_err()
+                .chain()
+                .any(|cause| cause.is::<hearth::control::host::ShuttingDown>())
+        );
+        assert_eq!(status(&host, "bob").await.status, OperationStatus::Verified);
+        untouched(&host, &["carol"]);
+    }
+
+    #[tokio::test]
+    async fn crash_during_second_effect_preserves_both_exact_receipts_for_replay() {
+        let lab = Lab::new();
+        let host = setup(&lab, &[("alice", 9001), ("bob", 9002)]).await;
+        host.submit(vm_job("first", "start", "alice", 9001))
+            .unwrap();
+        let runner = run(&host);
+        let first = receipt(&host, "first").await;
+        lab.edit(|world| {
+            world.faults.push(Fault {
+                step: Step::Start,
+                point: FaultPoint::AfterReceipt,
+            })
+        });
+        host.submit(vm_job("second", "start", "bob", 9002)).unwrap();
+        assert!(
+            runner
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is::<hearth::control::host::Crash>()
+        );
+        let second = receipt(&host, "second").await;
+        let journal = host.journal().unwrap();
+        for id in ["first", "second"] {
+            assert_eq!(journal.jobs[id].status, OperationStatus::Running);
+            assert_eq!(journal.jobs[id].steps.last().unwrap().phase, Phase::Intent);
+        }
+        drop(host);
+        finish(&lab, &first);
+        lab.edit(|world| {
+            *world.tasks.get_mut(&second).unwrap() =
+                json!({"status":"stopped","exitstatus":"failed"});
+            world.stall_tasks = false;
+        });
+        let tasks = lab.snapshot().tasks;
+        let host = lab.open().await;
+        host.run_pending().await.unwrap();
+        let journal = host.journal().unwrap();
+        assert_eq!(journal.jobs["first"].status, OperationStatus::Verified);
+        assert_eq!(journal.jobs["second"].status, OperationStatus::Blocked);
+        assert!(
+            journal.jobs["second"]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains(&second)
+        );
+        assert_eq!(
+            lab.snapshot().tasks,
+            tasks,
+            "replay must wait on the original receipts"
+        );
+    }
+}

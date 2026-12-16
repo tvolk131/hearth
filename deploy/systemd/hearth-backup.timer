@@ -1,0 +1,11 @@
+[Unit]
+Description=Hearth daily offline backup in the approved UTC maintenance window
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+AccuracySec=1min
+Persistent=false
+Unit=hearth-backup.service
+
+[Install]
+WantedBy=timers.target

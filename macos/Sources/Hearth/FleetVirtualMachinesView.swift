@@ -1,11 +1,18 @@
+import AppKit
 import HearthCore
 import SwiftUI
 
-private struct FleetVmAction: Identifiable {
+struct FleetVmAction: Identifiable {
+  /// One identity for the review sheet and its idempotent RPC.
   let id = UUID()
   let row: FleetVm
   let origin: MutationOrigin
   let kind: VmActionKind
+  var restarting = false
+
+  func startReview(for stopped: FleetVm) -> FleetVmAction {
+    FleetVmAction(row: stopped, origin: origin, kind: .start)
+  }
 }
 
 /// A disk or transfer sheet's VM and reviewed route. A sheet never rebinds its VM
@@ -27,7 +34,10 @@ struct VmSheetTarget: Identifiable {
 struct FleetVirtualMachinesView: View {
   @Environment(AppModel.self) private var model
   @Binding var showDeleted: Bool
-  @State private var serverFilter: UUID?
+  @Binding var serverFilter: UUID?
+  let createVm: (UUID) -> Void
+  @State private var search = ""
+  @State private var selection: FleetVm.ID?
   @State private var action: FleetVmAction?
   @State private var maintenance: VmSheetTarget?
   @State private var sortOrder = [
@@ -40,6 +50,9 @@ struct FleetVirtualMachinesView: View {
     model.fleetRows.filter {
       (serverFilter == nil || $0.serverId == serverFilter)
         && (showDeleted || $0.vm.state != .deleted)
+        && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
+          || $0.vm.owner.localizedCaseInsensitiveContains(search)
+          || String($0.vmId).contains(search))
     }.sorted(using: sortOrder)
   }
   private var importedSections: [(server: ServerProfile, records: [ImportedVm])] {
@@ -52,78 +65,110 @@ struct FleetVirtualMachinesView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      HStack {
-        Picker("Server", selection: $serverFilter) {
-          Text("All servers").tag(Optional<UUID>.none)
-          ForEach(model.fleetServers) {
-            Text($0.name).tag(Optional($0.id))
-          }
-        }.fixedSize()
-        Spacer()
-        Text("\(rows.count) virtual machine\(rows.count == 1 ? "" : "s")").foregroundStyle(
-          .secondary)
-      }.padding(.horizontal, 20)
-      ForEach(servers) { server in
-        HStack(spacing: 8) {
-          if model.refreshing(server.id) { ProgressView().controlSize(.small) }
-          Text("\(server.name) · \(model.freshness(server.id))").font(.caption).foregroundStyle(
-            .secondary)
-          if let backend = model.dashboard(forServer: server.id)?.backend {
-            BackendBadge(backend: backend)
-          }
-          AutoRefreshPausedBanner(serverId: server.id)
-          Spacer()
-        }.padding(.horizontal, 20)
-        if let failure = model.failure(forServer: server.id) {
-          FailureBox(title: "\(server.name): \(failure.title)", detail: failure.detail).padding(
-            .horizontal, 20)
-        }
-      }
-      if rows.isEmpty {
-        let loading = servers.contains { model.refreshing($0.id) }
-        let complete = servers.allSatisfy {
-          model.dashboard(forServer: $0.id) != nil && model.failure(forServer: $0.id) == nil
-        }
-        ContentUnavailableView(
-          loading
-            ? "Loading virtual machines"
-            : (complete ? "No virtual machines" : "VM list unavailable"),
-          systemImage: "desktopcomputer",
-          description: Text(
-            loading
-              ? "Contacting the selected servers…"
-              : (complete
-                ? "Create a VM or refresh the selected servers."
-                : "Refresh unavailable servers to load their VMs."))
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      if model.fleetServers.isEmpty {
+        FirstConnectionView()
       } else {
-        // Keep the native table's intrinsic size from expanding the split view.
-        GeometryReader { geometry in
-          table(compact: geometry.size.width < 860)
-        }
-      }
-      if !importedSections.isEmpty {
-        ScrollView {
-          VStack(alignment: .leading, spacing: 8) {
-            ForEach(importedSections, id: \.server.id) { section in
-              Text(section.server.name).font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 16)
-              ImportedVirtualMachinesView(records: section.records, serverId: section.server.id)
-            }
-          }
-        }
-        .frame(maxHeight: 280)
+        machineList
       }
     }
     .navigationTitle("Virtual Machines")
-    .task { model.loadFleetIfNeeded() }
-    .sheet(item: $action) { FleetVmActionSheet(action: $0) }
+    .task(id: model.fleetServers.compactMap { model.origin(forServer: $0.id) }) {
+      model.loadFleetIfNeeded()
+    }
+    .sheet(item: $action) { review in
+      FleetVmActionSheet(action: review) { stopped in
+        action = review.startReview(for: stopped)
+      }
+      .id(review.id)
+    }
     .sheet(item: $maintenance) { target in maintenanceSheet(target) }
   }
 
+  @ViewBuilder private var machineList: some View {
+    HStack(spacing: 16) {
+      ServerFilterPicker(selection: $serverFilter)
+      Spacer(minLength: 0)
+      Text("\(rows.count) VM\(rows.count == 1 ? "" : "s")").foregroundStyle(.secondary)
+      HStack(spacing: 4) {
+        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+        TextField("Name, owner or ID", text: $search)
+          .textFieldStyle(.plain).accessibilityLabel("Search virtual machines")
+        if !search.isEmpty {
+          Button {
+            search = ""
+          } label: {
+            Image(systemName: "xmark.circle.fill")
+          }
+          .buttonStyle(.plain).foregroundStyle(.secondary).help("Clear search")
+        }
+      }.padding(6).frame(maxWidth: 210)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
+    }.padding(.horizontal, 20)
+    ServerStatusLines(servers: servers)
+    if rows.isEmpty {
+      emptyList
+    } else {
+      // Keep the native table's intrinsic size from expanding the split view.
+      GeometryReader { geometry in
+        table(compact: geometry.size.width < 860)
+      }
+    }
+    if let row = rows.first(where: { $0.id == selection }) {
+      VmSummary(row: row).id(row.id)
+    }
+    if !importedSections.isEmpty {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(importedSections, id: \.server.id) { section in
+            Text(section.server.name).font(.subheadline.weight(.semibold))
+              .padding(.horizontal, 16)
+            ImportedVirtualMachinesView(records: section.records, serverId: section.server.id)
+          }
+        }
+      }
+      .frame(maxHeight: 280)
+    }
+  }
+
+  @ViewBuilder private var emptyList: some View {
+    let loading = servers.contains { model.refreshing($0.id) }
+    let complete = servers.allSatisfy {
+      model.dashboard(forServer: $0.id) != nil && model.failure(forServer: $0.id) == nil
+    }
+    let eligible = servers.filter { model.createVmIssue(forServer: $0.id) == nil }
+    if !search.isEmpty {
+      ContentUnavailableView.search(text: search)
+    } else if loading {
+      ProgressView("Loading virtual machines…")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      ContentUnavailableView {
+        Label(
+          complete ? "No virtual machines" : "VM list unavailable", systemImage: "desktopcomputer")
+      } description: {
+        if !complete {
+          Text("Refresh unavailable servers to load their VMs.")
+        } else if eligible.isEmpty {
+          Text(
+            servers.first.flatMap { model.createVmIssue(forServer: $0.id) }
+              ?? "VM creation is unavailable on these servers.")
+        } else {
+          Text("Create your first VM to get started.")
+        }
+      } actions: {
+        if eligible.count == 1, let server = eligible.first {
+          Button("New VM on \(server.name)…") { createVm(server.id) }
+            .buttonStyle(.borderedProminent)
+        } else if !complete {
+          Button("Refresh Servers") { for server in servers { model.refresh(server.id) } }
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+
   private func table(compact: Bool) -> some View {
-    Table(rows, sortOrder: $sortOrder) {
+    Table(rows, selection: $selection, sortOrder: $sortOrder) {
       TableColumn("Server", value: \.serverName) { row in
         VStack(alignment: .leading) {
           Text(row.serverName)
@@ -134,7 +179,19 @@ struct FleetVirtualMachinesView: View {
       }.width(min: compact ? 65 : 75, ideal: compact ? 65 : 120, max: compact ? 65 : nil)
       TableColumn("Name", value: \.name) { row in
         VStack(alignment: .leading) {
-          Text(row.vm.name).fontWeight(.medium)
+          HStack(spacing: 5) {
+            Text(row.vm.name).fontWeight(.medium).lineLimit(1)
+            if model.dashboard(forServer: row.serverId)?.sshCommand(for: row.vm) != nil {
+              Button {
+                selection = row.id
+              } label: {
+                Image(systemName: "terminal")
+              }
+              .buttonStyle(.borderless)
+              .accessibilityLabel("Show SSH details for \(row.name)")
+              .help("Select to see the SSH command")
+            }
+          }
           if !row.runningDuplicates.isEmpty {
             Text(
               compact
@@ -189,42 +246,42 @@ struct FleetVirtualMachinesView: View {
       let disk = model.maintenanceActions(for: row)
       if dashboard.operations.contains(where: { $0.vmId == row.vmId && $0.status == .blocked }) {
         Text(DisplayVocabulary.needsInvestigation)
-          .help("Review Operations on this VM’s server").font(.caption)
+          .help("Review Activity on this VM’s server").font(.caption)
           .foregroundStyle(.orange)
       } else if dashboard.diskShrinks.contains(where: {
         $0.owner == row.vm.owner && $0.vmId != row.vmId
       }) {
         Text("Owner disk shrink pending").font(.caption).foregroundStyle(.secondary)
           .help("Finish this owner's disk shrink on another VM first.")
-      } else if model.isVmBusy(row.vmId, on: row.serverId) {
-        Text("Pending").help("Review Pending Requests on this VM’s server").font(.caption)
-          .foregroundStyle(.secondary)
       } else if dashboard.operations.contains(where: {
         $0.vmId == row.vmId && !$0.status.isTerminal
       }) {
-        Text("In progress").help("Review Operations on this VM’s server").font(.caption)
+        Text("In progress").help("Review Activity on this VM’s server").font(.caption)
           .foregroundStyle(.secondary)
+      } else if model.isVmBusy(row.vmId, on: row.serverId) {
+        Text("Pending").help("Open Activity → Pending Requests for this VM’s server").font(.caption)
+          .foregroundStyle(.secondary)
+      } else if power.isEmpty && disk.isEmpty {
+        Text("—").foregroundStyle(.secondary).help(menuHelp(row, empty: true))
       } else {
         Menu("Actions") {
           ForEach(power, id: \.self) { kind in
             let issue = model.actionIssue(for: row, kind: kind, origin: origin)
-            let direct = row.sendsWithoutReview(kind)
             Button {
-              if direct {
-                model.submit(
-                  .vmAction(VmActionRequest(requestId: UUID(), vmId: row.vmId, kind: kind)),
-                  origin: origin)
-              } else {
-                action = FleetVmAction(row: row, origin: origin, kind: kind)
-              }
+              action = FleetVmAction(row: row, origin: origin, kind: kind)
             } label: {
-              Text(
-                (kind == .shutdown ? "Shut Down" : kind.rawValue.capitalized)
-                  + (direct ? "" : "…"))
+              Text(actionTitle(kind) + "…")
               if let issue { Text(issue) }
             }
             .disabled(issue != nil)
             .help(issue ?? "")
+            if kind == .shutdown && model.canReviewRestart(row) {
+              Button("Restart…") {
+                action = FleetVmAction(row: row, origin: origin, kind: .shutdown, restarting: true)
+              }
+              .disabled(issue != nil)
+              .help(issue ?? "Shut down gracefully, then review Start separately")
+            }
           }
           if !disk.isEmpty {
             if !power.isEmpty { Divider() }
@@ -240,11 +297,9 @@ struct FleetVirtualMachinesView: View {
           }
         }.fixedSize()
           .controlSize(compact ? .small : .regular)
-          .disabled(
-            (power.isEmpty && disk.isEmpty) || model.failure(forServer: row.serverId) != nil
-          )
+          .disabled(model.failure(forServer: row.serverId) != nil)
           .accessibilityLabel("Actions for \(row.vm.name) on \(row.serverName)")
-          .help(menuHelp(row, empty: power.isEmpty && disk.isEmpty))
+          .help(menuHelp(row, empty: false))
       }
     }
   }
@@ -310,15 +365,16 @@ private struct FleetVmActionSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   let action: FleetVmAction
+  let reviewStart: (FleetVm) -> Void
+  @State private var shutdownId: String?
   @State private var confirmation = ""
   @State private var failure: String?
   @State private var sending = false
   @State private var attempted = false
   /// Release the adopted VM's storage allocation after the delete; on by default.
   @State private var releaseStorage = true
-  @State private var requestId = UUID()
   private var title: String {
-    action.kind == .shutdown ? "Shut Down" : action.kind.rawValue.capitalized
+    actionTitle(action.kind)
   }
   /// The allocation this delete can also release, if any.
   private var releasable: StorageAllocation? {
@@ -328,7 +384,7 @@ private struct FleetVmActionSheet: View {
   }
   private var request: VmActionRequest {
     .confirmed(
-      requestId: requestId, vmId: action.row.vmId, kind: action.kind,
+      requestId: action.id, vmId: action.row.vmId, kind: action.kind,
       releaseStorage: releaseStorage, offer: releasable)
   }
   private var issue: String? {
@@ -347,7 +403,17 @@ private struct FleetVmActionSheet: View {
   }
   private var required: String? { action.row.confirmationRequired(for: action.kind) }
   var body: some View {
+    if let shutdownId {
+      RestartProgress(action: action, shutdownId: shutdownId, reviewStart: reviewStart)
+    } else {
+      review
+    }
+  }
+  private var review: some View {
     VStack(alignment: .leading, spacing: 14) {
+      if action.restarting {
+        Label("Restart · Step 1 of 2", systemImage: "arrow.clockwise").foregroundStyle(.secondary)
+      }
       Text("\(title) \(action.row.vm.name)?").font(.title2.weight(.semibold))
       LabeledContent("Server", value: action.row.serverName)
       LabeledContent("VM", value: "\(action.row.vm.vmId)")
@@ -363,7 +429,8 @@ private struct FleetVmActionSheet: View {
         if let releasable {
           Toggle(isOn: $releaseStorage) {
             Text(
-              "Also release its \(reservation(releasable)) storage allocation (\(releasable.dataset))")
+              "Also release its \(reservation(releasable)) storage allocation (\(releasable.dataset))"
+            )
             Text(
               "Frees the reservation in the pool once the delete is verified. The VM's data is already removed by the delete."
             )
@@ -371,7 +438,14 @@ private struct FleetVmActionSheet: View {
           .toggleStyle(.checkbox).disabled(sending || attempted)
         }
       case .stop: Text("Force the guest off. Running work inside it will be interrupted.")
-      case .shutdown: Text("Request a clean shutdown. This operation never forces the guest off.")
+      case .shutdown:
+        Text("Request a clean shutdown. Hearth will never force the guest off.")
+        if action.restarting {
+          Text(
+            "After the controller verifies shutdown, review Start separately. Closing this window leaves the VM stopped once shutdown completes."
+          )
+          .foregroundStyle(.secondary)
+        }
       default:
         Text(
           "Start this VM on \(action.row.serverName). Ensure another copy is not providing the same services."
@@ -430,8 +504,12 @@ private struct FleetVmActionSheet: View {
     Task {
       defer { sending = false }
       do throws(RpcFailure) {
-        _ = try await model.performMutation(.vmAction(request), origin: action.origin)
-        dismiss()
+        let result = try await model.performMutation(.vmAction(request), origin: action.origin)
+        if action.restarting, case .operation(let shutdown) = result {
+          shutdownId = shutdown.operationId
+        } else {
+          dismiss()
+        }
       } catch {
         // Rejections are final and configuration errors explain themselves;
         // only an unknown or unsent outcome can be retried with the same ID.
@@ -439,9 +517,124 @@ private struct FleetVmActionSheet: View {
         if case .configuration = error { retryable = false }
         failure =
           retryable
-          ? "\(error.detail) Review Pending Requests on \(action.row.serverName); retry there using the same request ID."
+          ? "\(error.detail) Retry with the same request ID in Activity → Pending Requests on \(action.row.serverName)."
           : "\(error.title): \(error.detail)"
       }
     }
+  }
+}
+
+private func actionTitle(_ kind: VmActionKind) -> String {
+  switch kind {
+  case .start: "Start"
+  case .shutdown: "Shut Down"
+  case .stop: "Force Stop"
+  case .delete: "Delete"
+  }
+}
+
+private struct RestartProgress: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+  let action: FleetVmAction
+  let shutdownId: String
+  let reviewStart: (FleetVm) -> Void
+
+  var body: some View {
+    let row = action.row
+    let unchanged = model.origin(forServer: row.serverId) == action.origin
+    let dashboard = unchanged ? model.dashboard(forServer: row.serverId) : nil
+    let operation = dashboard?.operations.first { $0.operationId == shutdownId }
+    let stopped = dashboard.flatMap { row.stoppedAfterShutdown(shutdownId, dashboard: $0) }
+    let issue = stopped.flatMap { model.actionIssue(for: $0, kind: .start, origin: action.origin) }
+    VStack(alignment: .leading, spacing: 16) {
+      Label("Restart · Step 2 of 2", systemImage: "arrow.clockwise").foregroundStyle(.secondary)
+      Text(row.qualifiedName).font(.title2.weight(.semibold))
+      if !unchanged {
+        Text("The profile changed. Close this review and verify the original server in Activity.")
+      } else if let failure = model.failure(forServer: row.serverId) {
+        FailureBox(title: failure.title, detail: failure.detail)
+      } else if stopped != nil {
+        Label("Shutdown verified. Review Start when you’re ready.", systemImage: "checkmark.circle")
+        DisabledReason(text: issue)
+      } else if operation?.status.isActive == true || model.refreshing(row.serverId) {
+        HStack {
+          ProgressView().controlSize(.small)
+          Text("Waiting for the controller to verify a clean shutdown…")
+        }
+      } else {
+        Text(
+          "Couldn’t verify a completed shutdown and stopped VM. Refresh or check the operation in Activity."
+        )
+        .foregroundStyle(.orange)
+      }
+      Text(
+        "Closing this review never starts the VM. You can choose Start later in Virtual Machines."
+      )
+      .font(.callout).foregroundStyle(.secondary)
+      HStack {
+        if unchanged {
+          Button("Refresh Servers") { model.refreshAll() }.disabled(model.fleetIsRefreshing)
+        }
+        Spacer()
+        Button("Close", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+        Button("Review Start…") {
+          if let stopped, issue == nil { reviewStart(stopped) }
+        }.disabled(stopped == nil || issue != nil)
+      }
+    }.padding(20).frame(width: 490)
+  }
+}
+
+private struct VmSummary: View {
+  @Environment(AppModel.self) private var model
+  let row: FleetVm
+  @State private var copied = false
+
+  var body: some View {
+    let dashboard = model.dashboard(forServer: row.serverId)
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text(row.qualifiedName).font(.headline)
+        Text("VM \(String(row.vmId)) · \(row.vm.owner)").foregroundStyle(.secondary)
+        Spacer()
+        VmStateBadge(state: row.vm.state)
+      }
+      if let command = dashboard?.sshCommand(for: row.vm) {
+        HStack {
+          Label(command, systemImage: "terminal")
+            .font(.body.monospaced()).textSelection(.enabled)
+          Spacer()
+          Button {
+            NSPasteboard.general.clearContents()
+            copied = NSPasteboard.general.setString(command, forType: .string)
+          } label: {
+            Label(
+              copied ? "Copied" : "Copy SSH Command",
+              systemImage: copied ? "checkmark" : "doc.on.doc")
+          }
+          .disabled(model.failure(forServer: row.serverId) != nil)
+          .accessibilityIdentifier("copy-ssh-command")
+          .onChange(of: command) { copied = false }
+          .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            copied = false
+          }
+        }
+        Text(
+          (row.vm.state == .stopped ? "Start this VM first. " : "")
+            + "Use the matching SSH key and a network route to this address. You may need a VPN or jump host. Hearth hasn’t tested the connection."
+        )
+        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      } else {
+        Text(
+          "\(Formatting.mib(row.vm.diskMib)) disk · \(Formatting.mib(row.vm.minMemoryMib))–\(Formatting.mib(row.vm.memoryMib)) memory · \(row.vm.cores) vCPU"
+        )
+        .font(.callout).foregroundStyle(.secondary)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 20).padding(.bottom, 14)
   }
 }

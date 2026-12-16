@@ -9,6 +9,8 @@ final class ServerSession {
   var hostInventory: HostInventory?
   var inventoryFailure: RpcFailure?
   var dashboard: DashboardResult?
+  /// Reads started before the last mutation cannot publish their results.
+  var dashboardRevision = UUID()
   var observation: ObservationResult?
   var imageCatalog: ImageCatalog?
   var catalogRevision = UUID()
@@ -50,7 +52,7 @@ final class ServerRegistry {
   private let emptySession = ServerSession()
 
   @ObservationIgnored weak var lifecycle: ServerSessionLifecycle?
-  @ObservationIgnored private let client: RpcClient
+  @ObservationIgnored let client: RpcClient
   @ObservationIgnored private let observationClient: ObservationClient
   @ObservationIgnored private let settingsStore: SettingsStore
 

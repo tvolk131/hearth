@@ -4,6 +4,14 @@ pub const ALPN: &[u8] = b"pve-dev/control/1";
 pub const MAX_REQUEST: usize = 65536;
 pub const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 
+/// Use a single canonical key for enrollment, invitation and revocation.
+pub fn device_endpoint(value: &str) -> Result<iroh::EndpointId, &'static str> {
+    value
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|_| "invalid device endpoint identity")
+}
+
 pub fn valid_image_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -257,6 +265,7 @@ pub enum Request {
     Budget {},
     ListImages {},
     ListImageCatalog {},
+    ListDevices {},
     ListVms {},
     /// Without `cursor` or `limit` this returns every visible operation as a
     /// bare array, as it always has. With either it returns one
@@ -395,7 +404,28 @@ pub struct OperationProgress {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeviceSummary {
+    pub endpoint_id: String,
+    pub user_id: String,
+    pub label: String,
+    pub revoked: bool,
+}
+
+/// A route within the operator's configured guest network. The controller
+/// does not assert that a client can reach it or that SSH is running.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GuestAccess {
+    pub vm_id: u16,
+    pub address: std::net::Ipv4Addr,
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Dashboard {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_access: Vec<GuestAccess>,
     pub identity: User,
     pub users: Vec<User>,
     pub budget: Budget,

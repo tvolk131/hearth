@@ -1,0 +1,113 @@
+{
+  "backend": "managed",
+  "budget": {
+    "allocated_mib": 4305,
+    "budget_mib": 8192,
+    "cores_allocated": 2,
+    "memory_allocated_mib": 1024,
+    "min_memory_allocated_mib": 512,
+    "remaining_mib": 3887
+  },
+  "capabilities": [
+    "create_guest",
+    "create_user",
+    "delete_empty_user",
+    "delete_new_vm",
+    "host_inventory",
+    "inspect_operation",
+    "list_image_catalog",
+    "manage_devices",
+    "member_vm_actions",
+    "recover_operation",
+    "shutdown_new_vm",
+    "start_new_vm",
+    "stop_new_vm",
+    "update_user_policy"
+  ],
+  "environment": "abcdef0123456789abcdef0123456789",
+  "guest_access": [
+    {
+      "address": "10.10.0.201",
+      "username": "ubuntu",
+      "vm_id": 9201
+    }
+  ],
+  "identity": {
+    "budget_mib": 8192,
+    "max_cores": 4,
+    "max_memory_budget_mib": 2048,
+    "max_vms": 2,
+    "min_memory_budget_mib": 512,
+    "ready": true,
+    "role": "member",
+    "user_id": "frank"
+  },
+  "operations": [
+    {
+      "created_at": 1700000000,
+      "error": null,
+      "kind": "ensure_user",
+      "operation_id": "71955f182f07a8e1a12da0fb6947fcc6981b194f5db8deeb85b54308b873e817",
+      "owner": "frank",
+      "progress": {
+        "completed_steps": 0,
+        "detail": "Waiting for helper admission",
+        "finished_at": null,
+        "started_at": null,
+        "total_steps": 3,
+        "updated_at": 1700000000
+      },
+      "request_id": "user-frank",
+      "status": "verified",
+      "step": "unit-test-catalog-transition-only",
+      "vm_id": null
+    },
+    {
+      "created_at": 1700000000,
+      "error": null,
+      "kind": "create_guest",
+      "operation_id": "f108a04e2230b4e27498728dc82f4f037da9203ba38986ceab13e2c484d5c7aa",
+      "owner": "frank",
+      "progress": {
+        "completed_steps": 0,
+        "detail": "Waiting for helper admission",
+        "finished_at": null,
+        "started_at": null,
+        "total_steps": 7,
+        "updated_at": 1700000000
+      },
+      "request_id": "contract",
+      "status": "verified",
+      "step": "unit-test-catalog-transition-only",
+      "vm_id": 9201
+    }
+  ],
+  "users": [
+    {
+      "budget_mib": 8192,
+      "max_cores": 4,
+      "max_memory_budget_mib": 2048,
+      "max_vms": 2,
+      "min_memory_budget_mib": 512,
+      "ready": true,
+      "role": "member",
+      "user_id": "frank"
+    }
+  ],
+  "vms": [
+    {
+      "cores": 2,
+      "disk_mib": 4096,
+      "guest": {
+        "image_sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+        "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGT3dRd3uA9zT/qLn2AsdPk+8AtrOaE1abxprqSEusfe"
+      },
+      "memory_mib": 1024,
+      "min_memory_mib": 512,
+      "name": "new-contract",
+      "owner": "frank",
+      "state": "stopped",
+      "vm_id": 9201
+    }
+  ]
+}

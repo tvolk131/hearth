@@ -4,6 +4,14 @@ public struct AppSettings: Codable, Hashable, Sendable {
   public static let timeoutRange: ClosedRange<Int> = 5...600
   public static let pollingRange: ClosedRange<Int> = 5...3600
 
+  // Resolve inside this copy of the application on every launch. A bare
+  // SwiftPM executable has no bundled CLI and must use an explicit path.
+  public static func bundledExecutablePath(in bundle: URL = Bundle.main.bundleURL) -> String {
+    guard bundle.pathExtension == "app" else { return "" }
+    let path = bundle.appendingPathComponent("Contents/Resources/bin/hearth").path
+    return executableIssues(path, fileManager: .default).isEmpty ? path : ""
+  }
+
   public var executablePath: String
   public var inventoryExecutablePath: String?
   public var servers: [ServerProfile]
@@ -36,7 +44,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
   public var pollingIntervalSeconds: Int
 
   public init(
-    executablePath: String = "", profilePath: String = "", timeoutSeconds: Int = 60,
+    executablePath: String = AppSettings.bundledExecutablePath(), profilePath: String = "",
+    timeoutSeconds: Int = 60,
     pollingEnabled: Bool = false, pollingIntervalSeconds: Int = 15
   ) {
     self.executablePath = executablePath
@@ -56,7 +65,9 @@ public struct AppSettings: Codable, Hashable, Sendable {
 
   public init(from decoder: any Decoder) throws {
     let values = try decoder.container(keyedBy: CodingKeys.self)
-    executablePath = try values.decode(String.self, forKey: .executablePath)
+    executablePath =
+      try values.decodeIfPresent(String.self, forKey: .executablePath)
+      ?? Self.bundledExecutablePath()
     inventoryExecutablePath = try values.decodeIfPresent(
       String.self, forKey: .inventoryExecutablePath)
     timeoutSeconds = try values.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 60
@@ -76,7 +87,10 @@ public struct AppSettings: Codable, Hashable, Sendable {
 
   public func encode(to encoder: any Encoder) throws {
     var values = encoder.container(keyedBy: CodingKeys.self)
-    try values.encode(executablePath, forKey: .executablePath)
+    // Don't save an absolute path into a bundle that can be moved or replaced.
+    if executablePath != Self.bundledExecutablePath() {
+      try values.encode(executablePath, forKey: .executablePath)
+    }
     try values.encodeIfPresent(inventoryExecutablePath, forKey: .inventoryExecutablePath)
     try values.encode(servers, forKey: .servers)
     try values.encodeIfPresent(selectedServerId, forKey: .selectedServerId)
@@ -129,6 +143,12 @@ public struct AppSettings: Codable, Hashable, Sendable {
 
   public var clampedPollingInterval: Int {
     min(max(pollingIntervalSeconds, Self.pollingRange.lowerBound), Self.pollingRange.upperBound)
+  }
+
+  /// A device can be set up before any profile exists, including when the
+  /// selected server is an observation-only host with a different executable.
+  public var deviceSetupIssue: String? {
+    Self.executableIssues(executablePath, fileManager: .default).first
   }
 
   public func validationIssues(fileManager: FileManager = .default) -> [String] {

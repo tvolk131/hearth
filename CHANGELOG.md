@@ -15,7 +15,26 @@ Notes on what these entries refer to:
   was used for some of these runs but was never committed to this repository.
 - Test counts are as reported at the time and are not current.
 
-## Unreleased
+## Unreleased · 0.1.0 candidate
+
+- Added a review-first [managed installer](docs/install.md), systemd services,
+  optional offline backups and verified binary switching for compatible state.
+- Added member self-service under an explicit root policy, scoped guest SSH
+  details, administrator device inventory and device-bound invitations.
+- Updated the [Mac app](macos/README.md) with setup, fleet overview, activity,
+  saved public keys and role-aware administration. The [CLI](docs/cli.md)
+  adds profiles, request IDs, waiting, completions and terminal formatting.
+  Scripts must confirm forced stop, device revocation and empty-account deletion.
+- Added offline recovery on cold copies, staged review and narrowly scoped
+  activation of a fresh loopback simulator. Physical restores remain fenced.
+- Split host execution and admission code, ported managed inventory to Rust
+  and added bounded controller reads and indexed status lookups. Two unrelated
+  power transitions can overlap. Storage and recovery stay exclusive.
+- Added a disposable managed-backend suite and [release packaging](docs/release.md)
+  for Linux x86-64 and native macOS.
+- Added a locked Proxmox base and automatic PR qualification. Hosted runs test
+  packaged installation, reboot, backup and rollback. With nested KVM they
+  also exercise managed guest boot, tenant isolation and concurrent starts.
 
 - Deleting an adopted VM can now also release its storage allocation in one
   action: `retire_storage: true` on the delete request (`hearth vm delete

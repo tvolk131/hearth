@@ -272,19 +272,22 @@ struct EditUserPolicySheet: View {
 struct AdminDevicesView: View {
   let origin: MutationOrigin?
   @Environment(AppModel.self) private var model
-  @State private var enrollDraft = EnrollDeviceDraft()
-  @State private var enrollIssues: [String] = []
-  @State private var revokeDraft = RevokeDeviceDraft()
-  @State private var revokeIssues: [String] = []
-  @State private var revokeCandidate: RevokeDeviceRequest?
+  @State private var draft = EnrollDeviceDraft()
+  @State private var issues: [String] = []
+  @State private var review: OnboardingDeviceReview?
 
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
         AdminOnly {
           DashboardGate { dashboard in
-            enrollForm(dashboard)
-            revokeForm
+            if dashboard.canManageDevices {
+              invitationForm(dashboard)
+              IssueList(messages: issues)
+              deviceList(dashboard)
+            } else {
+              DisabledReason(text: "This server has not enabled device management.")
+            }
           }
         }
       }
@@ -292,82 +295,118 @@ struct AdminDevicesView: View {
       .padding(.bottom, 20)
     }
     .navigationTitle("Devices")
-    .confirmationDialog(
-      "Revoke this device?",
-      isPresented: Binding(
-        get: { revokeCandidate != nil }, set: { if !$0 { revokeCandidate = nil } }),
-      presenting: revokeCandidate
-    ) { request in
-      Button("Revoke Device", role: .destructive) {
-        if model.submit(.revokeDevice(request), origin: origin) != nil {
-          revokeDraft = RevokeDeviceDraft()
-        }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: { request in
-      Text("Endpoint \(request.endpointId) will no longer be able to connect.")
+    .onChange(of: origin) {
+      review = nil
+      draft = EnrollDeviceDraft()
+      issues = []
     }
-  }
-
-  private func enrollForm(_ dashboard: DashboardResult) -> some View {
-    SectionCard(title: "Enroll Device", systemImage: "plus.viewfinder") {
-      VStack(alignment: .leading, spacing: 10) {
-        Text("Enter the device's public iroh endpoint ID. Never paste a private key.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        Form {
-          Picker("User", selection: $enrollDraft.userId) {
-            Text("Choose…").tag("")
-            ForEach(dashboard.users.filter { $0.state == .active && $0.ready }) { user in
-              Text(user.userId).tag(user.userId)
-            }
-          }
-          TextField("Endpoint ID", text: $enrollDraft.endpointId, prompt: Text("64 hex characters"))
-            .font(.body.monospaced())
-            .autocorrectionDisabled()
-          TextField("Label", text: $enrollDraft.label, prompt: Text("Frank laptop"))
-        }
-        .formStyle(.grouped)
-        .frame(maxWidth: 620)
-        IssueList(messages: enrollIssues)
-        Button("Enroll Device") {
-          switch enrollDraft.build() {
-          case .failure(let failure):
-            enrollIssues = failure.messages
-          case .success(let request):
-            enrollIssues = []
-            if model.submit(request, origin: origin) != nil {
-              enrollDraft = EnrollDeviceDraft()
-            }
-          }
-        }
+    .sheet(item: $review) { candidate in
+      OnboardingDeviceSheet(review: candidate) {
+        if !candidate.listed { draft = EnrollDeviceDraft() }
       }
     }
   }
 
-  private var revokeForm: some View {
-    SectionCard(title: "Revoke Device", systemImage: "minus.circle") {
+  private func invitationForm(_ dashboard: DashboardResult) -> some View {
+    SectionCard(title: "Invite a Device", systemImage: "person.badge.plus") {
       VStack(alignment: .leading, spacing: 10) {
-        Form {
-          TextField("Endpoint ID", text: $revokeDraft.endpointId, prompt: Text("64 hex characters"))
-            .font(.body.monospaced())
-            .autocorrectionDisabled()
+        Text(
+          "Ask the owner to copy their public endpoint ID from Settings → Set Up This Mac. Never paste a private key."
+        )
+        .font(.callout).foregroundStyle(.secondary)
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+          GridRow {
+            Text("Account")
+            Picker("Account", selection: $draft.userId) {
+              Text("Choose…").tag("")
+              ForEach(
+                dashboard.users.filter { $0.state == .active && $0.ready && $0.role.isRecognized }
+              ) { user in
+                Text("\(user.userId) · \(user.role.isAdmin ? "Administrator" : "Member")").tag(
+                  user.userId)
+              }
+            }.labelsHidden()
+          }
+          GridRow {
+            Text("Endpoint ID")
+            TextField("Endpoint ID", text: $draft.endpointId, prompt: Text("64 hexadecimal digits"))
+              .labelsHidden().font(.body.monospaced()).autocorrectionDisabled()
+          }
+          GridRow {
+            Text("Device label")
+            TextField("Device label", text: $draft.label, prompt: Text("Work laptop"))
+              .labelsHidden()
+          }
         }
-        .formStyle(.grouped)
-        .frame(maxWidth: 620)
-        IssueList(messages: revokeIssues)
-        Button("Revoke…", role: .destructive) {
-          switch revokeDraft.build() {
-          case .failure(let failure):
-            revokeIssues = failure.messages
-          case .success(let request):
-            revokeIssues = []
-            if case .revokeDevice(let revoke) = request {
-              revokeCandidate = revoke
-            }
+        .frame(maxWidth: 640)
+        Button("Review Invitation…") {
+          switch draft.build() {
+          case .failure(let failure): issues = failure.messages
+          case .success(.enrollDevice(let device)):
+            invite(
+              DeviceSummary(
+                endpointId: device.endpointId, userId: device.userId, label: device.label,
+                revoked: false))
+          default: break
           }
         }
       }
     }
+  }
+
+  private func deviceList(_ dashboard: DashboardResult) -> some View {
+    SectionCard(title: "Devices on \(model.serverName(on: origin))", systemImage: "laptopcomputer")
+    {
+      VStack(alignment: .leading, spacing: 10) {
+        if dashboard.devices.isEmpty {
+          Text("No devices reported.").foregroundStyle(.secondary)
+        }
+        ForEach(dashboard.devices) { device in
+          HStack {
+            VStack(alignment: .leading, spacing: 6) {
+              HStack {
+                Text(device.label.isEmpty ? "Unnamed device" : device.label).fontWeight(.medium)
+                Text(device.userId).foregroundStyle(.secondary)
+                if device.endpointId == model.selectedServer?.identity?.deviceId {
+                  Pill(text: "Current device", color: .blue)
+                }
+                Pill(
+                  text: device.revoked ? "Revoked" : "Active",
+                  color: device.revoked ? .secondary : .green)
+              }
+              Text(device.endpointId).font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            if !device.revoked {
+              Button("Export Invitation…") { invite(device) }
+              Button("Revoke…", role: .destructive) { revoke(device) }
+            }
+          }
+          if device.id != dashboard.devices.last?.id { Divider() }
+        }
+      }
+    }
+  }
+
+  private func invite(_ device: DeviceSummary) {
+    do throws(RpcFailure) {
+      review = try OnboardingDeviceReview.prepareInvitation(
+        model: model, origin: origin, device: device
+      ) {
+        OnboardingFiles.save(
+          "hearth-invitation.json",
+          message: "Choose a new location for the invitation. Review access before approval.")
+      }
+      issues = []
+    } catch { issues = [error.detail] }
+  }
+
+  private func revoke(_ device: DeviceSummary) {
+    do throws(RpcFailure) {
+      review = try OnboardingDeviceReview(
+        model: model, origin: origin, device: device, action: .revoke)
+      issues = []
+    } catch { issues = [error.detail] }
   }
 }

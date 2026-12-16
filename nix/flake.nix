@@ -12,12 +12,12 @@
         let pkgs = import nixpkgs { inherit system; };
         in {
           checks = pkgs.mkShell {
-            packages = with pkgs; [ cargo rustc rustfmt clippy python3 pkg-config actionlint ];
+            packages = with pkgs; [ cargo rustc rustfmt clippy python3 pkg-config actionlint gitMinimal ];
           };
           default = pkgs.mkShell {
             packages = with pkgs; [
               qemu python3 openssh curl xorriso gnupg cacert
-              cargo rustc rustfmt clippy pkg-config actionlint
+              cargo rustc rustfmt clippy pkg-config actionlint gitMinimal
               zig cargo-zigbuild
             ];
           };

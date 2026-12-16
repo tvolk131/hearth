@@ -12,8 +12,7 @@ import HearthCore
 @MainActor
 @Observable
 final class AppModel {
-  /// True while a page that spans every server is showing (Servers, Virtual
-  /// Machines, Operations, Pending Requests): refresh and notices then cover all servers.
+  /// Overview, Virtual Machines and Activity refresh and show notices across servers.
   var fleetPageActive = true
 
   @ObservationIgnored let registry: ServerRegistry
@@ -82,7 +81,7 @@ final class AppModel {
       && (selectedServer?.expectedBackend == nil
         || selectedServer?.expectedBackend == dashboard?.backend)
   }
-  /// Active operations across every controller, for the Operations sidebar badge.
+  /// Active operations across every controller, for the Activity sidebar badge.
   var activeOperationCount: Int {
     fleetServers.reduce(0) {
       $0 + (dashboard(forServer: $1.id)?.operations.filter { $0.status.isActive }.count ?? 0)
@@ -115,7 +114,9 @@ final class AppModel {
   }
   func refresh() { refresher.refresh() }
   func refresh(_ id: UUID) { refresher.refresh(id) }
-  func refreshServer(_ id: UUID) { refresher.refreshServer(id) }
+  func refreshServer(_ id: UUID, forceDashboard: Bool = false) {
+    refresher.refreshServer(id, forceDashboard: forceDashboard)
+  }
   func refreshServers(onlyStale: Bool = false) { refresher.refreshServers(onlyStale: onlyStale) }
   func refreshAll(onlyStale: Bool = false) { refresher.refreshAll(onlyStale: onlyStale) }
   func loadFleetIfNeeded() { refresher.loadFleetIfNeeded() }

@@ -11,7 +11,9 @@ use hearth::control::{
 
 #[derive(Parser)]
 #[command(
-    about = "Experimental durable multi-user controller with explicit bounded trial backends"
+    version,
+    name = "hearthd",
+    about = "Hearth account, quota and virtual machine controller"
 )]
 struct Cli {
     #[command(subcommand)]

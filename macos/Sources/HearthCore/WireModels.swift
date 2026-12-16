@@ -283,6 +283,25 @@ public struct OperationProgress: Codable, Hashable, Sendable {
     }
 }
 
+public struct DeviceSummary: Codable, Hashable, Sendable, Identifiable {
+    public let endpointId: String
+    public let userId: String
+    public let label: String
+    public let revoked: Bool
+    public var id: String { endpointId }
+
+    public init(endpointId: String, userId: String, label: String, revoked: Bool) {
+        self.endpointId = endpointId
+        self.userId = userId
+        self.label = label
+        self.revoked = revoked
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case endpointId = "endpoint_id", userId = "user_id", label, revoked
+    }
+}
+
 public struct DashboardResult: Codable, Hashable, Sendable {
     public var identity: User
     public var users: [User]
@@ -295,10 +314,14 @@ public struct DashboardResult: Codable, Hashable, Sendable {
     public var capabilities: [String]
     public var importedVms: [ImportedVm]
     public var storageAllocations: [StorageAllocation]
+    public var devices: [DeviceSummary]
+    public var guestAccess: [GuestAccess]
 
     public init(
         identity: User, users: [User], budget: Budget, vms: [Vm], operations: [OperationRecord],
-        environment: String, backend: BackendKind, diskShrinks: [PendingDiskShrink] = [], capabilities: [String] = [], importedVms: [ImportedVm] = [], storageAllocations: [StorageAllocation] = []
+        environment: String, backend: BackendKind, diskShrinks: [PendingDiskShrink] = [], capabilities: [String] = [],
+        importedVms: [ImportedVm] = [], storageAllocations: [StorageAllocation] = [],
+        devices: [DeviceSummary] = [], guestAccess: [GuestAccess] = []
     ) {
         self.identity = identity
         self.users = users
@@ -311,9 +334,15 @@ public struct DashboardResult: Codable, Hashable, Sendable {
         self.capabilities = capabilities
         self.importedVms = importedVms
         self.storageAllocations = storageAllocations
+        self.devices = Permissions(identity: identity).isAdmin ? devices : []
+        self.guestAccess = guestAccess
     }
 
-    enum CodingKeys: String, CodingKey { case identity, users, budget, vms, operations, environment, backend, capabilities; case diskShrinks = "disk_shrinks", importedVms = "imported_vms", storageAllocations = "storage_allocations" }
+    enum CodingKeys: String, CodingKey {
+        case identity, users, budget, vms, operations, environment, backend, capabilities, devices
+        case diskShrinks = "disk_shrinks", importedVms = "imported_vms", storageAllocations = "storage_allocations"
+        case guestAccess = "guest_access"
+    }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(identity: try c.decode(User.self, forKey: .identity), users: try c.decode([User].self, forKey: .users),
@@ -321,7 +350,9 @@ public struct DashboardResult: Codable, Hashable, Sendable {
             operations: try c.decode([OperationRecord].self, forKey: .operations), environment: try c.decode(String.self, forKey: .environment),
             backend: try c.decode(BackendKind.self, forKey: .backend), diskShrinks: try c.decodeIfPresent([PendingDiskShrink].self, forKey: .diskShrinks) ?? [], capabilities: try c.decodeIfPresent([String].self, forKey: .capabilities) ?? [],
             importedVms: try c.decodeIfPresent([ImportedVm].self, forKey: .importedVms) ?? [],
-            storageAllocations: try c.decodeIfPresent([StorageAllocation].self, forKey: .storageAllocations) ?? [])
+            storageAllocations: try c.decodeIfPresent([StorageAllocation].self, forKey: .storageAllocations) ?? [],
+            devices: try c.decodeIfPresent([DeviceSummary].self, forKey: .devices) ?? [],
+            guestAccess: try c.decodeIfPresent([GuestAccess].self, forKey: .guestAccess) ?? [])
     }
 }
 

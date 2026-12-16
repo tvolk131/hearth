@@ -94,14 +94,15 @@ final class MutationCoordinator {
   /// Returns typed migration grants/receipts only after the same durable
   /// request bookkeeping used by ordinary forms. Unknown replies remain
   /// retryable in Pending Requests with their original route and payload.
-  func performMutation(_ request: RpcRequest, origin: MutationOrigin) async throws(RpcFailure)
+  func performMutation(_ request: RpcRequest, origin: MutationOrigin, invitationOutput: URL? = nil) async throws(RpcFailure)
     -> MutationAcknowledgement
   {
     let id: UUID
     let launch: Launch
     do throws(Refusal) {
       id = try admit(request, origin: origin, delivery: .awaited)
-      launch = try self.launch(id, origin: origin, delivery: .awaited)
+      launch = try self.launch(
+        id, origin: origin, delivery: .awaited, invitationOutput: invitationOutput)
     } catch { throw error.awaitedFailure }
     let task = launch.task
     let outcome = await withTaskCancellationHandler {
@@ -182,7 +183,9 @@ final class MutationCoordinator {
 
   /// The single send path: rechecks the route, marks the attempt in flight,
   /// persists the ledger before anything launches, then starts one child process.
-  private func launch(_ id: UUID, origin: MutationOrigin?, delivery: Delivery)
+  private func launch(
+    _ id: UUID, origin: MutationOrigin?, delivery: Delivery, invitationOutput: URL? = nil
+  )
     throws(Refusal) -> Launch
   {
     let background = delivery == .background
@@ -225,7 +228,7 @@ final class MutationCoordinator {
       do throws(RpcFailure) {
         outcome = .success(
           try await client.submit(
-            request, configuration: configuration,
+            request, configuration: configuration, invitationOutput: invitationOutput,
             onState: { [weak self] state in await self?.setSendState(state, id: id) },
             shouldLaunch: { [weak self] in
               await self?.authorizeLaunch(
@@ -330,7 +333,7 @@ final class MutationCoordinator {
     persistLedger()
     // Finishing an A action must never refresh selected server B or a replacement A profile.
     if registry.sessions[server.id]?.revision == revision && sendState != .queued {
-      refresher.refresh(server.id)
+      refresher.refreshAfterMutation(server.id)
     }
   }
 

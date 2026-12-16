@@ -510,7 +510,7 @@ async fn real_iroh_transport_authenticates_devices_and_pins_environment() {
             &admin,
             Request::EnrollDevice {
                 user_id: "frank".into(),
-                endpoint_id: enrolled_peer.clone(),
+                endpoint_id: enrolled_peer.to_uppercase(),
                 label: "wire test".into(),
             },
         )
@@ -534,11 +534,15 @@ async fn real_iroh_transport_authenticates_devices_and_pins_environment() {
             .code,
         "forbidden"
     );
+    let session = transport::ClientSession::open(&enrolled, None)
+        .await
+        .unwrap();
+    assert!(session.request(Request::Whoami {}).await.unwrap().ok);
     store
         .handle(
             &admin,
             Request::RevokeDevice {
-                endpoint_id: enrolled_peer,
+                endpoint_id: enrolled_peer.to_uppercase(),
             },
         )
         .unwrap();
@@ -548,6 +552,8 @@ async fn real_iroh_transport_authenticates_devices_and_pins_environment() {
             .unwrap()
             .ok
     );
+    assert!(!session.request(Request::Whoami {}).await.unwrap().ok);
+    session.close().await;
     assert!(store.authorized(&frank));
     let mut wrong_server = admin_profile;
     wrong_server.server.endpoint.id = SecretKey::generate().public();

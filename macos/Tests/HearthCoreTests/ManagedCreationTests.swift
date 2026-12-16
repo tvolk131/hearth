@@ -172,3 +172,127 @@ struct ManagedCreationTests {
         #expect(row.observedAt == 1794500000 && row.vm.state == .stopped)
     }
 }
+
+extension ManagedCreationTests {
+    @Test func diskEstimateMatchesControllerChargingAndHandlesOverflow() {
+        var d = draft()
+        d.diskMib = "4096"
+        #expect(d.estimatedDiskChargeMib == 4305)
+        d.diskMib = "32"
+        #expect(d.estimatedDiskChargeMib == 44)
+        d.diskMib = String(UInt64.max)
+        #expect(d.estimatedDiskChargeMib == nil)
+    }
+
+    @Test func memberAccessRequiresAnActiveOwnerAndBothCapabilities() throws {
+        var d = managedDashboard(admin: false)
+        let vm = Vm(vmId: 9201, owner: d.identity.userId, name: "dev-erin", diskMib: 4096,
+                    memoryMib: 1024, minMemoryMib: 512, cores: 2, state: .running)
+        d.vms = [vm]
+        let catalog = ImageCatalog(images: [approved])
+        var create = draft()
+        create.owner = ""
+        let request = try create.build(requestId: UUID(), allowOwner: false, requireGuest: true, catalog: catalog).get()
+        let other = try draft().build(requestId: UUID(), allowOwner: true, requireGuest: true, catalog: catalog).get()
+        func power(_ kind: VmActionKind, retire: Bool = false) -> RpcRequest {
+            .vmAction(VmActionRequest(requestId: UUID(), vmId: vm.vmId, kind: kind, retireStorage: retire))
+        }
+
+        #expect(d.canCreateManagedVm)
+        #expect(d.requestIssue(request, catalog: catalog) == nil)
+        #expect(d.requestIssue(request, catalog: nil) != nil)
+        #expect(d.requestIssue(other, catalog: catalog) != nil)
+        #expect(d.availableActions(for: vm) == [.shutdown, .delete])
+        #expect(d.requestIssue(power(.stop), catalog: nil) != nil)
+        #expect(d.requestIssue(power(.delete, retire: true), catalog: nil) != nil)
+        for kind in [VmActionKind.start, .shutdown, .delete] {
+            #expect(d.requestIssue(power(kind), catalog: nil) == nil)
+            var missing = d
+            missing.capabilities.removeAll { $0 == DashboardResult.managedCapabilityByAction[kind.rawValue] }
+            #expect(missing.requestIssue(power(kind), catalog: nil) != nil)
+        }
+        var changed = d
+        changed.vms[0].owner = "someone-else"
+        #expect(changed.availableActions(for: vm).isEmpty)
+        #expect(changed.requestIssue(power(.shutdown), catalog: nil) != nil)
+        for capability in ["create_guest", "list_image_catalog", "member_vm_actions"] {
+            var missing = d
+            missing.capabilities.removeAll { $0 == capability }
+            #expect(!missing.canCreateManagedVm)
+            #expect(missing.requestIssue(request, catalog: catalog) != nil)
+        }
+        var inactive = d
+        inactive.identity.state = .deleting
+        var unknown = d
+        unknown.identity.role = UserRole(rawValue: "future")
+        d.capabilities.removeAll { $0 == "member_vm_actions" }
+        for denied in [d, inactive, unknown] {
+            #expect(!denied.canCreateManagedVm)
+            #expect(denied.availableActions(for: vm).isEmpty)
+            #expect(denied.requestIssue(request, catalog: catalog) != nil)
+            #expect(denied.requestIssue(power(.delete), catalog: nil) != nil)
+        }
+        d.identity.role = .admin
+        #expect(d.canCreateManagedVm)
+        #expect(d.availableActions(for: vm) == [.shutdown, .stop, .delete])
+    }
+
+    @Test func managedDevicesRequireAnAdminAndManageDevices() throws {
+        var d = managedDashboard()
+        let endpoint = String(repeating: "a", count: 64)
+        let device = DeviceSummary(endpointId: endpoint, userId: "frank", label: "Work Mac", revoked: false)
+        d.devices = [device]
+        let encoded = try JSONEncoder().encode(d)
+        let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let devices = try #require(object["devices"] as? [[String: Any]])
+        #expect(devices.first?["endpoint_id"] as? String == endpoint)
+        #expect(devices.first?["user_id"] as? String == "frank")
+        #expect(try JSONDecoder().decode(DashboardResult.self, from: encoded).devices == [device])
+        var member = d
+        member.identity.role = .member
+        #expect(try JSONDecoder().decode(DashboardResult.self, from: JSONEncoder().encode(member)).devices.isEmpty)
+        var legacy = d
+        legacy.capabilities.removeAll { $0 == "manage_devices" }
+        #expect(d.canManageDevices)
+        #expect(!member.canManageDevices)
+        #expect(!legacy.canManageDevices)
+        let requests: [RpcRequest] = [
+            .enrollDevice(EnrollDeviceRequest(userId: "frank", endpointId: endpoint, label: "Work Mac")),
+            .revokeDevice(RevokeDeviceRequest(endpointId: endpoint)),
+        ]
+        for request in requests {
+            #expect(d.requestIssue(request, catalog: nil) == nil)
+            #expect(member.requestIssue(request, catalog: nil) != nil)
+            #expect(legacy.requestIssue(request, catalog: nil) != nil)
+        }
+    }
+
+    @Test func sshInstructionsAreScopedAndCannotContainShellSyntax() {
+        var d = managedDashboard(admin: false)
+        let vm = Vm(vmId: 9201, owner: d.identity.userId, name: "dev-erin", diskMib: 4096,
+                    memoryMib: 1024, minMemoryMib: 512, cores: 2, state: .stopped)
+        let access = GuestAccess(vmId: vm.vmId, address: "10.10.0.201", username: "ubuntu")
+        d.guestAccess = [access]
+        #expect(d.sshCommand(for: vm) == nil)
+        d.vms = [vm]
+        #expect(d.sshCommand(for: vm) == "ssh ubuntu@10.10.0.201")
+        d.guestAccess.append(access)
+        #expect(d.sshCommand(for: vm) == nil)
+        for address in ["10.10.0.201; id", "10.10.0.201\nwhoami", "10.10.0.201\0command", "-oProxyCommand=x", "abc"] {
+            #expect(GuestAccess(vmId: 9201, address: address, username: "guest").sshCommand == nil)
+        }
+        for name in ["-o", "foo@host", "$(date)", "bad\nname", "x; y"] {
+            #expect(GuestAccess(vmId: 9201, address: access.address, username: name).sshCommand == nil)
+        }
+        d.guestAccess = [access]
+        d.vms[0].owner = "other"
+        #expect(d.sshCommand(for: d.vms[0]) == nil)
+        d.identity.role = .admin
+        #expect(d.sshCommand(for: d.vms[0]) == "ssh ubuntu@10.10.0.201")
+        d.vms[0].state = .deleted
+        #expect(d.sshCommand(for: d.vms[0]) == nil)
+        d.vms = [vm]
+        d.backend = .lab
+        #expect(d.sshCommand(for: vm) == nil)
+    }
+}

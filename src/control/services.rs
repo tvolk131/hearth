@@ -23,9 +23,8 @@ impl Services {
             .await
             .map_err(|e| failure("unavailable", &format!("{e:#}")))?;
         let binding = store
-            .read()
-            .map_err(|e| failure("internal", &e.to_string()))?
-            .binding;
+            .binding()
+            .map_err(|e| failure("internal", &e.to_string()))?;
         if !response
             .binding
             .as_ref()
@@ -60,51 +59,59 @@ impl Services {
         request: Request,
     ) -> Result<Value, ApiError> {
         match request {
-            Request::Dashboard {} => {
-                let mut dashboard = store.handle(peer, Request::Dashboard {})?;
-                let catalog = store
-                    .read()
+            Request::Dashboard {} | Request::ListVms {} => {
+                // Authorize before asking the helper for live state. Read the
+                // member-scoped snapshot after the await, including any
+                // revocations and unfinished work accepted in the meantime.
+                store.actor(peer)?;
+                let binding = store
+                    .binding()
                     .map_err(|e| failure("internal", &e.to_string()))?;
-                if let Some(managed) = &catalog.binding.managed {
-                    let response = self
-                        .helper(
-                            store,
-                            HostRequest::VmStates {
-                                binding: Box::new(host::HostBinding {
-                                    environment: catalog.binding.environment.clone(),
-                                    backend: catalog.binding.backend.clone(),
-                                    pool_guid: managed.pool_guid.clone(),
-                                    managed: Some(managed.clone()),
-                                    physical_trial: None,
-                                }),
-                            },
-                        )
-                        .await?;
-                    let states = response
-                        .inspection
-                        .and_then(|v| v.as_array().cloned())
-                        .ok_or_else(|| failure("internal", "invalid runtime inventory"))?;
-                    if let Some(vms) = dashboard["vms"].as_array_mut() {
-                        for vm in vms {
-                            let id = vm["vm_id"].as_u64();
-                            if matches!(vm["state"].as_str(), Some("running" | "stopped"))
-                                && !catalog.operations.values().any(|o| {
-                                    o.public.vm_id.map(u64::from) == id
-                                        && !o.public.status.is_terminal()
-                                })
-                                && let Some(observed) =
-                                    states.iter().find(|s| s["vmid"].as_u64() == id)
-                                && matches!(
-                                    observed["status"].as_str(),
-                                    Some("running" | "stopped")
-                                )
-                            {
-                                vm["state"] = observed["status"].clone();
-                            }
+                let Some(managed) = binding.managed else {
+                    return store.handle(peer, request);
+                };
+                let response = self
+                    .helper(
+                        store,
+                        HostRequest::VmStates {
+                            binding: Box::new(host::HostBinding {
+                                environment: binding.environment,
+                                backend: binding.backend,
+                                pool_guid: managed.pool_guid.clone(),
+                                managed: Some(managed),
+                                physical_trial: None,
+                            }),
+                        },
+                    )
+                    .await?;
+                let states = response
+                    .inspection
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| failure("internal", "invalid runtime inventory"))?;
+                let mut dashboard = store.dashboard_for(peer)?;
+                for vm in &mut dashboard.vms {
+                    if matches!(vm.state, VmState::Running | VmState::Stopped)
+                        && !dashboard
+                            .operations
+                            .iter()
+                            .any(|o| o.vm_id == Some(vm.vm_id) && !o.status.is_terminal())
+                        && let Some(observed) = states
+                            .iter()
+                            .find(|s| s["vmid"].as_u64() == Some(u64::from(vm.vm_id)))
+                    {
+                        match observed["status"].as_str() {
+                            Some("running") => vm.state = VmState::Running,
+                            Some("stopped") => vm.state = VmState::Stopped,
+                            _ => {}
                         }
                     }
                 }
-                Ok(dashboard)
+                if matches!(request, Request::ListVms {}) {
+                    Ok(json!(dashboard.vms))
+                } else {
+                    Ok(json!(dashboard))
+                }
             }
             Request::HostInventory {} => {
                 Self::administrator(store, peer)?;

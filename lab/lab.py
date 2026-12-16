@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import secrets
+import shlex
 import signal
 import shutil
 import socket
@@ -123,8 +124,36 @@ def identity():
     return directory
 
 
-def seed(directory, nonce):
+def package_inventory(report):
+    """Drop the pveversion header, retaining every line from dpkg-query -W."""
+    lines = report.splitlines(keepends=True)
+    first = next((i for i, line in enumerate(lines) if "\t" in line), len(lines))
+    packages = lines[first:]
+    if not packages or any(not re.fullmatch(r"[a-z0-9][a-z0-9.+-]+(?::amd64)?\t[0-9][a-zA-Z0-9.+~:-]*\n", line)
+                           for line in packages):
+        raise RuntimeError("Missing or malformed dpkg-query inventory")
+    return "".join(packages)
+
+
+def package_lock():
+    # inputs.json binds the entire lock into inputs_digest, including for
+    # callers that independently verify the base's inputs and bootstrap.
+    data = (ROOT / "lab/packages.lock").read_bytes()
+    if hashlib.sha256(data).hexdigest() != INPUTS["packages_sha256"]:
+        raise RuntimeError("Package lock checksum mismatch; review lab/packages.lock and lab/inputs.json")
+    return data.decode("ascii")
+
+
+def seed(directory, nonce, *, refresh_snapshot=None):
     keys = identity()
+    # Only the separate, disposable lock refresh can resolve new versions.
+    refreshing = refresh_snapshot is not None
+    settings = {
+        "snapshot": refresh_snapshot if refreshing else INPUTS["debian_snapshot"],
+        "key_url": INPUTS["proxmox_key_url"],
+        "key_sha256": INPUTS["proxmox_key_sha256"],
+        "packages_sha256": "refresh" if refreshing else INPUTS["packages_sha256"],
+    }
     service = """[Unit]
 After=network-online.target
 Wants=network-online.target
@@ -147,6 +176,9 @@ WantedBy=multi-user.target
                      "ed25519_public": (keys / "host.pub").read_text().strip()},
         "write_files": [
             {"path": "/etc/pve-dev-lab-id", "content": nonce + "\n", "permissions": "0600"},
+            {"path": "/etc/pve-dev-lab-apt", "permissions": "0600",
+             "content": "".join(f"{key}={shlex.quote(value)}\n" for key, value in settings.items())},
+            {"path": "/etc/pve-dev-lab-packages.lock", "content": "" if refreshing else package_lock()},
             {"path": "/usr/local/sbin/pve-lab-bootstrap", "permissions": "0700",
              "content": (ROOT / "lab/bootstrap.sh").read_text()},
             {"path": "/etc/systemd/system/pve-lab-bootstrap.service", "content": service},
@@ -315,12 +347,25 @@ def seal_digest():
     return hashlib.sha256((ROOT / "lab/seal.sh").read_bytes()).hexdigest()
 
 
+def sealed_disk_digest(path):
+    with path.open("rb") as disk:
+        return hashlib.file_digest(disk, "sha256").hexdigest()
+
+
+def verify_packages(directory, expected):
+    report = directory / "packages.txt"
+    if not report.is_file() or package_inventory(report.read_text()) != expected:
+        raise RuntimeError(f"Missing or changed base package inventory; compare {report} with lab/packages.lock")
+
+
 def build(timeout):
     directory = HOME / "base"
     directory.mkdir(mode=0o700, exist_ok=True)
     directory.chmod(0o700)
     inputs = hashlib.sha256((ROOT / "lab/inputs.json").read_bytes() + (ROOT / "lab/bootstrap.sh").read_bytes()).hexdigest()
+    packages = package_lock()
     seal = seal_digest()
+    root = directory / "root.qcow2"
     stamp = directory / "build.json"
     if stamp.exists():
         info = json.loads(stamp.read_text())
@@ -330,6 +375,9 @@ def build(timeout):
             print("Base predates sealing: it still holds this machine's lab SSH keys; never share or cache it", flush=True)
         elif info["seal_sha256"] != seal:
             raise RuntimeError("Base seal script changed; preserve or remove .lab/base explicitly before rebuilding")
+        verify_packages(directory, packages)
+        if not root.is_file() or info.get("root_sha256") != sealed_disk_digest(root):
+            raise RuntimeError("Base disk missing or changed since package verification and shutdown")
         download()
         print(f"Using existing base: {directory}", flush=True)
         return
@@ -338,7 +386,6 @@ def build(timeout):
         nonce_file.write_text(secrets.token_hex(16))
     nonce = nonce_file.read_text().strip()
     source = download()
-    root = directory / "root.qcow2"
     if not root.exists():
         run(["qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", str(source), str(root), "16G"])
     seed(directory, nonce)
@@ -349,6 +396,7 @@ def build(timeout):
         result = ssh(directory, "pveversion --verbose; dpkg-query -W", capture_output=True, text=True, timeout=120)
         result.check_returncode()
         (directory / "packages.txt").write_text(result.stdout)
+        verify_packages(directory, packages)
         sealed = ssh(directory, "bash -s", input=(ROOT / "lab/seal.sh").read_text(), capture_output=True, text=True, timeout=300)
         if sealed.returncode:
             raise RuntimeError(f"Sealing the base failed: {sealed.stdout}{sealed.stderr}")
@@ -356,6 +404,7 @@ def build(timeout):
         raise RuntimeError("Base did not shut down cleanly; refusing to seal it")
     run(["qemu-img", "check", str(root)])
     atomic_json(stamp, {"schema": 1, "inputs_digest": inputs, "seal_sha256": seal, "proxmox": version,
+                        "root_sha256": sealed_disk_digest(root),
                         "build_seconds": round(time.monotonic() - started, 1),
                         "emulation": emulation, "debian": INPUTS, "nonce": nonce})
     print(f"Base built and shut down: {stamp}", flush=True)
@@ -367,12 +416,28 @@ def main():
 
     signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description="Disposable, loopback-only real Proxmox lab; never uses production SSH config")
-    parser.add_argument("command", choices=["build", "control-test", "guest-test"])
+    parser.add_argument("command", choices=["build", "control-test", "guest-test", "managed-test", "install-test"])
     parser.add_argument("--timeout", type=int, default=5400)
-    parser.add_argument("--linux-bin-dir", type=pathlib.Path, help="Directory containing Linux hearthd and hearth-host binaries for control-test")
+    parser.add_argument("--linux-bin-dir", type=pathlib.Path, help="Directory containing Linux hearthd and hearth-host binaries")
+    parser.add_argument("--archive", type=pathlib.Path, help="Candidate Linux release archive for install-test")
+    parser.add_argument("--previous-archive", type=pathlib.Path, help="Compatible Linux archive for upgrade and rollback")
+    parser.add_argument("--maintenance-only", action="store_true",
+                        help="Exercise packaged services on an empty sealed lab without a managed guest")
     parser.add_argument("--accel", choices=ACCELERATORS, default=os.environ.get("PVE_LAB_ACCEL", "auto"),
                         help="Outer QEMU accelerator: auto (KVM if /dev/kvm is usable, else TCG), kvm (no fallback) or tcg (force); default $PVE_LAB_ACCEL or auto")
     arguments = parser.parse_args()
+    if arguments.command == "install-test":
+        if arguments.linux_bin_dir:
+            parser.error("install-test uses packaged binaries only")
+        if not all(path and path.is_file() for path in (arguments.archive, arguments.previous_archive)):
+            parser.error("install-test requires existing --archive and --previous-archive files")
+        if arguments.archive.samefile(arguments.previous_archive):
+            parser.error("install-test needs two distinct release archives")
+        if arguments.accel == "tcg":
+            parser.error("install-test requires a KVM-accelerated Proxmox VM")
+        arguments.accel = "kvm"
+    elif arguments.archive or arguments.previous_archive or arguments.maintenance_only:
+        parser.error("--archive, --previous-archive and --maintenance-only require install-test")
     os.environ["PVE_LAB_ACCEL"] = arguments.accel
     HOME.mkdir(mode=0o700, exist_ok=True)
     HOME.chmod(0o700)
@@ -380,10 +445,15 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if arguments.command == "build":
             build(arguments.timeout)
+        elif arguments.command == "install-test":
+            import install_suite
+            install_suite.run(sys.modules[__name__], arguments.timeout, arguments.archive,
+                              arguments.previous_archive, maintenance_only=arguments.maintenance_only)
         else:
             import control_suite
             control_suite.run(sys.modules[__name__], arguments.timeout, arguments.linux_bin_dir,
-                              bootable=arguments.command == "guest-test")
+                              bootable=arguments.command in ("guest-test", "managed-test"),
+                              managed=arguments.command == "managed-test")
 
 
 if __name__ == "__main__":

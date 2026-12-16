@@ -1615,3 +1615,355 @@ fn refusal_acknowledgment_is_limited_to_managed_lifecycle_and_delete() {
     );
     assert_eq!(refused.unwrap_err().code, "forbidden");
 }
+
+fn enroll_member(f: &Fixture, name: &str) -> String {
+    f.store.handle(&f.peer, user(name)).unwrap();
+    complete(&f.store);
+    let endpoint = iroh::SecretKey::generate().public().to_string();
+    f.store
+        .handle(
+            &f.peer,
+            Request::EnrollDevice {
+                user_id: name.into(),
+                endpoint_id: endpoint.clone(),
+                label: format!("{name} Mac"),
+            },
+        )
+        .unwrap();
+    endpoint
+}
+
+#[tokio::test]
+async fn self_service_does_not_grant_administration_or_allow_other_owners() {
+    use hearth::control::{services::Services, vm_change::RecoveryKind};
+    let mut binding = managed();
+    binding.admin_only_mutations = false;
+    let f = fixture(binding);
+    let member = enroll_member(&f, "frank");
+    let other = enroll_member(&f, "heidi");
+    let accepted = f.store.handle(&member, create("frank", "one")).unwrap();
+    complete(&f.store);
+    let operation_id = accepted["operation_id"].as_str().unwrap();
+    let services = Services {
+        host_socket: f._dir.path().join("no-helper"),
+        migration: None,
+    };
+    let before = f.store.read().unwrap();
+    let expected_revision = before.users["heidi"].policy_revision;
+    for request in [
+        Request::EnrollDevice {
+            user_id: "frank".into(),
+            endpoint_id: iroh::SecretKey::generate().public().to_string(),
+            label: "extra".into(),
+        },
+        Request::RevokeDevice { endpoint_id: other },
+        user("empty"),
+        Request::UpdateUserPolicy {
+            request_id: "edit".into(),
+            user_id: "heidi".into(),
+            expected_revision,
+            policy: policy(),
+        },
+        Request::DeleteUser {
+            request_id: "remove".into(),
+            user_id: "heidi".into(),
+            expected_revision,
+        },
+        create("heidi", "cross-owner"),
+        delete_and_retire("retire", 9201),
+        Request::InspectOperation {
+            operation_id: operation_id.into(),
+        },
+        Request::RecoverOperation {
+            request_id: "recover".into(),
+            operation_id: operation_id.into(),
+            inspection_id: "a".repeat(64),
+            kind: RecoveryKind::AcknowledgeRefusal,
+            confirm_recovery: true,
+        },
+    ] {
+        let denied = services
+            .handle(&f.store, &member, request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, "forbidden", "{request:?}: {denied:?}");
+    }
+    assert_eq!(f.store.read().unwrap().revision, before.revision);
+}
+
+#[tokio::test]
+async fn managed_vm_list_and_dashboard_share_live_member_scoped_state() {
+    use hearth::control::services::Services;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
+    let mut binding = managed();
+    binding.admin_only_mutations = false;
+    let f = fixture(binding);
+    let member = enroll_member(&f, "frank");
+    let other = enroll_member(&f, "heidi");
+    f.store.handle(&member, create("frank", "one")).unwrap();
+    f.store.handle(&other, create("heidi", "two")).unwrap();
+    complete(&f.store);
+    let services = Services {
+        host_socket: f._dir.path().join("helper"),
+        migration: None,
+    };
+    let socket = UnixListener::bind(&services.host_socket).unwrap();
+    let read = |request| async {
+        let respond = async {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let mut body = Vec::new();
+            stream.read_to_end(&mut body).await.unwrap();
+            let message: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(message["action"], "vm_states");
+            let reply = json!({"ok":true,"response":{
+                "environment":ENV, "status":"verified","step":"vm_states",
+                "binding": helper(&f.binding),
+                "inspection":[{"vmid":9201,"status":"running"},{"vmid":9202,"status":"running"}]
+            }});
+            stream
+                .write_all(&serde_json::to_vec(&reply).unwrap())
+                .await
+                .unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(services.handle(&f.store, &member, request), respond)
+        })
+        .await
+        .unwrap();
+        response.unwrap()
+    };
+    let list = read(Request::ListVms {}).await;
+    assert_eq!(list, read(Request::Dashboard {}).await["vms"]);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["vm_id"], 9201);
+    assert_eq!(list[0]["state"], "running");
+    assert_eq!(f.store.read().unwrap().vms[&9201].state, VmState::Stopped);
+}
+
+#[test]
+fn self_service_scopes_devices_guest_routes_and_lifecycle_across_restart() {
+    let mut policy = managed();
+    policy.admin_only_mutations = false;
+    let f = fixture(policy);
+    let first = enroll_member(&f, "frank");
+    let other = enroll_member(&f, "heidi");
+    let before = f.store.handle(&first, Request::Budget {}).unwrap();
+    let a = f.store.handle(&first, create("frank", "one")).unwrap();
+    let b = f.store.handle(&other, create("heidi", "two")).unwrap();
+    assert_eq!(a["vm_id"], 9201);
+    assert_eq!(b["vm_id"], 9202);
+    assert!(
+        f.store
+            .handle(&first, Request::Dashboard {})
+            .unwrap()
+            .get("guest_access")
+            .is_none()
+    );
+    complete(&f.store);
+    let revision = f.store.read().unwrap().revision;
+    let d = f.store.handle(&first, Request::Dashboard {}).unwrap();
+    assert!(
+        d["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("member_vm_actions"))
+    );
+    assert!(d.get("devices").is_none());
+    assert!(d.get("storage_allocations").is_none());
+    assert_eq!(
+        d["guest_access"],
+        json!([{"vm_id":9201,"address":"10.10.0.201","username":"ubuntu"}])
+    );
+    assert_eq!(d["users"].as_array().unwrap().len(), 1);
+    assert!(
+        d["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["owner"] == "frank")
+    );
+    let devices = f.store.handle(&f.peer, Request::ListDevices {}).unwrap();
+    assert_eq!(devices.as_array().unwrap().len(), 3);
+    assert_eq!(
+        devices,
+        f.store.handle(&f.peer, Request::Dashboard {}).unwrap()["devices"]
+    );
+    assert_eq!(
+        f.store
+            .handle(&first, Request::ListDevices {})
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    assert_eq!(
+        f.store
+            .handle(
+                &first,
+                Request::GetOperation {
+                    operation_id: b["operation_id"].as_str().unwrap().into()
+                }
+            )
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    for kind in ["start", "shutdown", "stop", "delete"] {
+        let value = json!({"action":"vm_action","kind":kind,"request_id":kind,"vm_id":9202});
+        assert_eq!(call(&f.store, &first, value).unwrap_err().code, "forbidden");
+    }
+    assert_eq!(f.store.read().unwrap().revision, revision);
+    for kind in ["start", "shutdown", "start", "stop", "delete"] {
+        let request = json!({"action":"vm_action","kind":kind,"request_id":format!("{kind}-{}",f.store.read().unwrap().revision),"vm_id":9201});
+        let result = call(&f.store, &first, request.clone()).unwrap();
+        complete(&f.store);
+        assert_eq!(
+            call(&f.store, &first, request).unwrap()["operation_id"],
+            result["operation_id"]
+        );
+    }
+    assert_eq!(f.store.handle(&first, Request::Budget {}).unwrap(), before);
+    assert!(
+        f.store
+            .handle(&first, Request::Dashboard {})
+            .unwrap()
+            .get("guest_access")
+            .is_none()
+    );
+    f.store
+        .handle(
+            &f.peer,
+            Request::RevokeDevice {
+                endpoint_id: first.clone(),
+            },
+        )
+        .unwrap();
+    assert!(!f.store.authorized(&first));
+    drop(f.store);
+    let store = Store::open(&f.path, &f.binding).unwrap();
+    assert!(!store.authorized(&first));
+    assert_eq!(
+        store
+            .handle(&first, Request::Dashboard {})
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    let d = store.handle(&other, Request::Dashboard {}).unwrap();
+    assert_eq!(d["guest_access"][0]["vm_id"], 9202);
+    assert_eq!(d["vms"][0]["state"], "stopped");
+    assert!(store.pending().unwrap().is_empty());
+}
+
+#[test]
+fn swift_managed_dashboard_contract() {
+    let mut policy = managed();
+    policy.admin_only_mutations = false;
+    let f = fixture(policy);
+    let member = enroll_member(&f, "frank");
+    f.store
+        .handle(&member, create("frank", "contract"))
+        .unwrap();
+    complete(&f.store);
+    let mut dashboard = f.store.handle(&member, Request::Dashboard {}).unwrap();
+    for op in dashboard["operations"].as_array_mut().unwrap() {
+        op["created_at"] = json!(1700000000);
+        op["progress"]["updated_at"] = json!(1700000000);
+    }
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/managed-member.json");
+    if std::env::var_os("HEARTH_UPDATE_WIRE_FIXTURES").is_some() {
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&dashboard).unwrap()),
+        )
+        .unwrap();
+    }
+    let fixture: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        dashboard, fixture,
+        "Recheck the Rust/Swift contract before regenerating the fixture"
+    );
+}
+
+#[test]
+fn deployment_and_disposable_lab_generate_valid_controller_and_helper_bindings() {
+    // Feed the actual Python generators into both Rust validators. No host
+    // commands or identity files are needed to generate these public pins.
+    let result = std::process::Command::new("python3")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import json, sys
+sys.path[:0] = ["lab", "deploy"]
+import hearth_managed, managed_suite
+env = sys.argv[1]
+with open("deploy/managed.example.json") as source:
+    spec = json.load(source)
+spec.update(environment=env, machine_id_sha256="a"*64, pool_guid="111", admin_endpoint_id="b"*64)
+spec["image"]["image_sha256"] = "c"*64
+print(json.dumps({
+    "install": hearth_managed.managed_config(spec, "222"),
+    "lab": managed_suite.managed_config(env, "111", "222", "a"*64, "c"*64),
+    "policies": {"frank": managed_suite.GUEST_POLICY, "heidi": managed_suite.SMALL_POLICY},
+    "cores": managed_suite.guest_suite.GUEST_CORES,
+}))
+"#,
+            ENV,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let generated: Value = serde_json::from_slice(&result.stdout).unwrap();
+    for name in ["install", "lab"] {
+        let config: ManagedConfig = serde_json::from_value(generated[name].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&config).unwrap(), generated[name]);
+        assert_eq!(config.binding.admin_only_mutations, name == "install");
+        config.binding.validate(&config.environment).unwrap();
+        let f = fixture(config.binding);
+        let host = helper(&f.binding);
+        host.validate().unwrap();
+        if name == "lab" {
+            let member = iroh::SecretKey::generate().public().to_string();
+            for user in ["frank", "heidi"] {
+                let mut request = generated["policies"][user].clone();
+                request["action"] = json!("create_user");
+                request["request_id"] = json!(format!("new-{user}"));
+                request["user_id"] = json!(user);
+                call(&f.store, &f.peer, request).unwrap();
+                complete(&f.store);
+            }
+            call(
+                &f.store,
+                &f.peer,
+                json!({"action":"enroll_device","user_id":"frank",
+                "label":"frank lab","endpoint_id":member}),
+            )
+            .unwrap();
+            let request = json!({"action":"create_vm","name":"managed-lab","request_id":"member-guest",
+                "disk_mib":4096,"memory_mib":1024,"min_memory_mib":512,"cores":generated["cores"],
+                "guest":{"image_sha256":"c".repeat(64),"ssh_public_key":KEY}});
+            let accepted = call(&f.store, &member, request).unwrap();
+            assert_eq!(accepted["vm_id"], 9201);
+            complete(&f.store);
+            let view = f.store.handle(&member, Request::Dashboard {}).unwrap();
+            assert_eq!(view["budget"]["allocated_mib"], 4305);
+            assert_eq!(
+                view["guest_access"],
+                json!([{"vm_id":9201,"username":"dev","address":"10.77.0.11"}])
+            );
+        }
+        for record in f.store.read().unwrap().operations.values() {
+            host.validate_job(&record.job).unwrap();
+        }
+    }
+}

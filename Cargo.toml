@@ -9,7 +9,8 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6"
 libc = "0.2"
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
 redb = "3"

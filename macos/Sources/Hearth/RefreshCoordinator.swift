@@ -51,8 +51,11 @@ final class RefreshCoordinator: ServerSessionLifecycle {
 
   // MARK: Fleet refresh
 
-  func refreshServer(_ id: UUID) {
+  func refreshServer(_ id: UUID, forceDashboard: Bool = false) {
     guard inventoryTasks[id] == nil, let origin = registry.origin(forServer: id) else { return }
+    // A manual Overview refresh should read even a recent dashboard. Use the
+    // regular refresh task so concurrent requests can share the same read.
+    if forceDashboard { refresh(id) }
     inventoryTasks[id] = Task { [weak self] in
       await self?.loadHost(on: origin)
       // A settings change may have cancelled and replaced this task; keep the new handle.
@@ -75,13 +78,14 @@ final class RefreshCoordinator: ServerSessionLifecycle {
   func refreshServers(onlyStale: Bool = false) {
     for server in registry.fleetServers {
       if onlyStale {
+        guard server.isTrusted else { continue }
         let session = sessions[server.id]
         let firstInventory =
           isAdmin(onServer: server.id) && session?.hostInventory == nil
           && session?.inventoryBackgroundPaused != true
         guard needsInitialLoad(server.id) || firstInventory else { continue }
       }
-      refreshServer(server.id)
+      refreshServer(server.id, forceDashboard: !onlyStale)
     }
   }
   /// Manual refresh of every fleet server. `onlyStale` is the background path:
@@ -127,15 +131,17 @@ final class RefreshCoordinator: ServerSessionLifecycle {
         await refresh.value
         if Task.isCancelled { throw RpcFailure.cancelled }
         if let failure = sessions[origin.serverId]?.refreshFailure { throw failure }
-      }
-      if sessions[origin.serverId]?.dashboard == nil
+      } else if sessions[origin.serverId]?.dashboard == nil
         || (sessions[origin.serverId]?.lastRefreshedAt.map { Date().timeIntervalSince($0) > 15 }
           ?? true)
       {
         _ = try await loadDashboard(on: origin)
       }
       // Hardware inventory is administrator-only; members never request it.
-      guard isAdmin(onServer: origin.serverId) else {
+      guard isAdmin(onServer: origin.serverId),
+        let dashboard = session.dashboard,
+        dashboard.backend != .managed || dashboard.supports("host_inventory")
+      else {
         sessions[origin.serverId]?.hostInventory = nil
         sessions[origin.serverId]?.inventoryFailure = nil
         sessions[origin.serverId]?.inventoryBackgroundPaused = false
@@ -164,6 +170,11 @@ final class RefreshCoordinator: ServerSessionLifecycle {
     refresh(id)
   }
 
+  func refreshAfterMutation(_ id: UUID) {
+    sessions[id]?.dashboardRevision = UUID()
+    refresh(id)
+  }
+
   func refresh(_ id: UUID) {
     guard refreshTasks[id] == nil, let session = sessions[id] else {
       return
@@ -179,12 +190,25 @@ final class RefreshCoordinator: ServerSessionLifecycle {
     }
     session.isRefreshing = true
     let client = self.client
+    let revision = session.dashboardRevision
     refreshTasks[id] = Task { [weak self] in
-      let result: Result<DashboardResult, RpcFailure>
-      do throws(RpcFailure) {
-        result = .success(try await client.dashboard(configuration: configuration))
-      } catch { result = .failure(error) }
-      guard let self, self.sessions[id]?.revision == session.revision else { return }
+      // Keep callers waiting on this task until we have a post-mutation read.
+      // Multiple writes during a read need only one follow-up.
+      var reading = revision
+      var result: Result<DashboardResult, RpcFailure>
+      while true {
+        do throws(RpcFailure) {
+          result = .success(try await client.dashboard(configuration: configuration))
+        } catch { result = .failure(error) }
+        guard self?.sessions[id] === session else { return }
+        if Task.isCancelled {
+          result = .failure(.cancelled)
+          break
+        }
+        if reading == session.dashboardRevision { break }
+        reading = session.dashboardRevision
+      }
+      guard let self else { return }
       self.refreshTasks[id] = nil
       session.isRefreshing = false
       switch result {
@@ -242,9 +266,11 @@ final class RefreshCoordinator: ServerSessionLifecycle {
   }
 
   func loadDashboard(on origin: MutationOrigin) async throws(RpcFailure) -> DashboardResult {
+    let revision = sessions[origin.serverId]?.dashboardRevision
     do throws(RpcFailure) {
       let value = try await routes.queryOnRoute(
         .dashboard, origin: origin, as: DashboardResult.self)
+      guard sessions[origin.serverId]?.dashboardRevision == revision else { throw .cancelled }
       sessions[origin.serverId]?.dashboard = value
       sessions[origin.serverId]?.lastRefreshedAt = Date()
       sessions[origin.serverId]?.refreshFailure = nil
@@ -252,7 +278,9 @@ final class RefreshCoordinator: ServerSessionLifecycle {
       followActiveOperations(origin.serverId)
       return value
     } catch {
-      if origin == registry.origin(forServer: origin.serverId), error != .cancelled {
+      if origin == registry.origin(forServer: origin.serverId), error != .cancelled,
+        sessions[origin.serverId]?.dashboardRevision == revision
+      {
         sessions[origin.serverId]?.refreshFailure = error
         sessions[origin.serverId]?.backgroundPaused = true
       }

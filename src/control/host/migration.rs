@@ -265,7 +265,7 @@ impl Host {
         Ok((snapshot, native))
     }
     pub(super) async fn handle_migration(&self, request: HostMigrationRequest) -> Result<Value> {
-        let _execution = self.execution.lock().await;
+        let _execution = self.execution.write().await;
         // A stopping helper finishes the effect in flight (shutdown waits for
         // this lock) but starts no new one; the caller retries after restart.
         if self.stopping()
