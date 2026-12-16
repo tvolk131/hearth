@@ -20,7 +20,7 @@ def operation(command):
         if program in ("ssh-keygen", "qemu-img", "qemu-system-x86_64", "xorriso"):
             return program
         command = command[-1] if program == "ssh" else ""
-    for action in ("discover", "install", "status", "descriptor", "backup", "upgrade", "rollback"):
+    for action in ("discover", "install", "status", "descriptor", "backup", "upgrade", "rollback", "resume"):
         if "hearth_managed.py " + action in command:
             if action in ("install", "upgrade", "rollback"):
                 return action + ("_apply" if " --apply " in command else "_review")

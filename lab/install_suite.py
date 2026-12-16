@@ -26,6 +26,16 @@ OP = "/usr/bin/python3 -I " + LIB + "/hearth_managed.py"
 CLI = LIB + "/current/hearth"
 SOCKET = "/run/hearth-host/host.sock"
 PIN_FIELDS = ("environment", "server_id", "pool_guid")
+# Exit at the real metadata rename inside the disposable overlay. The installed
+# operator and service files stay byte-for-byte identical to the archive.
+INTERRUPT_SWITCH = """import os, runpy, sys
+def interrupt(event, args):
+    if event == "os.rename" and args[1] == "/etc/hearth/active.json":
+        os._exit(75)
+sys.addaudithook(interrupt)
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 BRIDGE = """[Unit]
 Description=Isolated disposable lab guest bridge
 After=network.target zfs-import.target
@@ -430,7 +440,29 @@ test "$(stat -c %U:%G:%a /var/lib/hearth/helper)" = root:root:700
                 "independent verification differs from maintenance receipt")
         return args
 
-    def switch(self, action, source, target):
+    def interrupted_upgrade(self, arguments, source, target, before):
+        result = self.remote(f"python3 -I - {LIB}/hearth_managed.py {arguments}",
+                             input=INTERRUPT_SWITCH, allow_failure=True, timeout=self.timeout)
+        require(result.returncode == 75, "upgrade did not stop at the metadata rename")
+        self.remote(f"""set -e
+test "$(readlink {LIB}/current)" = {LIB}/releases/{target.release_id}
+for unit in hearthd.service hearth-host.service; do
+    test "$(systemctl show "$unit" -p ActiveState --value)" = inactive
+done""")
+        claim = self.read("cat /etc/hearth/maintenance")
+        switch = claim["switch"]
+        stamp = switch["backup"]
+        require(claim["release"] == source.release_id and claim["environment"] == self.nonce
+                and switch["before"] == self.read("cat /etc/hearth/active.json")
+                and switch["before"]["release"] == source.release_id and switch["target"] == target.release_id
+                and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}", stamp),
+                "missing interrupted upgrade evidence")
+        saved = self.read(f"cat /var/lib/hearth/receipts/{stamp}.json")
+        require(fingerprint(saved) == switch["record_sha256"], "switch receipt digest mismatch")
+        self.verify_backup(saved, source, target, before)
+        return self.read(f"{OP} resume --external-effects-quiesced", timeout=self.timeout)
+
+    def switch(self, action, source, target, *, interrupt=False):
         before = self.snapshot()
         selection = (f"upgrade --bin-dir {PACKAGE}/bin" if action == "upgrade"
                      else f"rollback --release {target.release_id}")
@@ -438,14 +470,18 @@ test "$(stat -c %U:%G:%a /var/lib/hearth/helper)" = root:root:700
         expected = {"action": action, "from": source.release_id, "to": target.release_id,
                     "installation": self.pins, "binary_sha256": target.binaries}
         token = approve(self.read(command, timeout=300), expected)
-        record = self.read(f"{command} --apply {token} --compatible-state --external-effects-quiesced",
-                           timeout=self.timeout)
+        arguments = f"{selection} --apply {token} --compatible-state --external-effects-quiesced"
+        if interrupt:
+            record = self.interrupted_upgrade(arguments, source, target, before)
+        else:
+            record = self.read(f"{OP} {arguments}", timeout=self.timeout)
         self.services(target)
-        self.verify_backup(record, source, target, before)
+        self.verify_backup(record, target if interrupt else source, None if interrupt else target, before)
         require(self.read("cat /etc/hearth/active.json") ==
                 {"release": target.release_id, "previous": source.release_id}
                 and self.snapshot() == before, "binary switch changed authority, journals or resources")
-        self.check(f"reviewed_{action}_retained_journals_devices_and_resources")
+        self.check("interrupted_upgrade_resumed_with_verified_backups" if interrupt
+                   else f"reviewed_{action}_retained_journals_devices_and_resources")
 
     def stop(self):
         self.remote("""set -e
@@ -607,6 +643,7 @@ done""", timeout=1100)
         managed_suite.verify_final_inventory(self.remote, self.config)
         self.verify_quota()
         self.services(self.previous)
+        self.switch("upgrade", self.previous, self.package, interrupt=True)
         self.stop()
         self.summary["managed_vm_lifecycle_verified"] = not self.maintenance
         self.check("exact_final_inventory_and_clean_worker_stops")

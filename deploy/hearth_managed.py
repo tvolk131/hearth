@@ -447,29 +447,40 @@ def release_path(release):
 def stage(directory, hashes):
     release = fingerprint(hashes)
     dest = release_path(release)
-    mkdir(dest, 0o755)
+    # Publish only complete directories. A cancelled copy must not reserve the
+    # release ID or force the operator to remove files before a reviewed retry.
+    pending = dest.with_name(".stage-" + uuid.uuid4().hex)
+    mkdir(pending, 0o755)
     for name in BINS:
-        new_file(dest / name, directory / name, 0o755)
-    require(binaries(dest) == hashes, "binary changed during staging")
+        new_file(pending / name, directory / name, 0o755)
+    require(binaries(pending) == hashes, "binary changed during staging")
+    absent(dest)
+    pending.rename(dest)
+    sync_dir(dest.parent)
     return release
 
 
+def replace_json(path, value):
+    pending = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
+    new_file(pending, value)
+    pending.replace(path)
+    sync_dir(path.parent)
+
+
 def activate(release, previous):
-    # Changing binaries never replaces either database. A partial switch fails
-    # the double check in installed() and leaves the maintenance gate closed.
+    # The durable link selects the release. Only an explicit resume with the
+    # verified switch record may reconcile an interrupted metadata update.
     link = LIB / "current"
-    pending = ETC / "active.new"
+    pending = LIB / (".current-" + uuid.uuid4().hex)
     if previous is None:
         absent(link)
         absent(ETC / "active.json")
     else:
         require(link.readlink() == release_path(previous), "current release drift")
-    new_file(pending, {"release": release, "previous": previous})
-    (LIB / "current.new").symlink_to(release_path(release))
-    (LIB / "current.new").replace(link)
+    pending.symlink_to(release_path(release))
+    pending.replace(link)
     sync_dir(LIB)
-    pending.replace(ETC / "active.json")
-    sync_dir(ETC)
+    replace_json(ETC / "active.json", {"release": release, "previous": previous})
 
 
 def unit_hashes(directory):
@@ -747,7 +758,7 @@ def controller_binding(config):
             "guest_images": [image["image_sha256"] for image in binding["images"]]}
 
 
-def installed():
+def installed(*, resume_claim=None):
     trusted(ETC, directory=True)
     private(ETC, directory=True)
     pins = read_json(ETC / "installed.json")
@@ -764,6 +775,8 @@ def installed():
             unit_hashes(SYSTEM) == pins["unit_sha256"], "unit or operator drift")
     check_units()
     active = read_json(ETC / "active.json")
+    if resume_claim is not None:
+        active = resume_selection(resume_claim, pins, active)
     release = release_path(active["release"])
     require((LIB / "current").lstat().st_uid == trusted(LIB, directory=True).st_uid and
             (LIB / "current").readlink() == release and
@@ -903,15 +916,54 @@ def export(pins, config, release, candidate):
     return record
 
 
-def maintenance(pins, config, release, candidate=None, resume=False, new_binaries=None):
+def resume_selection(claim, pins, active):
+    """Select an already approved release, without changing either pointer."""
+    require(claim["environment"] == pins["environment"], "maintenance environment drift")
+    if "switch" not in claim:
+        require(claim == {"release": active["release"], "environment": pins["environment"]},
+                "maintenance gate differs from the installed release")
+        return active
+    fields(claim, "release environment switch")
+    switch = claim["switch"]
+    fields(switch, "before target backup record_sha256")
+    before = switch["before"]
+    fields(before, "release previous")
+    after = {"release": switch["target"], "previous": claim["release"]}
+    require(before["release"] == claim["release"] != switch["target"],
+            "invalid maintenance switch")
+    link = (LIB / "current").readlink()
+    if link == release_path(before["release"]):
+        require(active == before, "unexpected previous release metadata")
+        return before
+    require(link == release_path(after["release"]) and active in (before, after),
+            "unrecognized interrupted release switch")
+    return after
+
+
+def switch_receipt(claim, pins, release):
+    switch = claim["switch"]
+    stamp = switch["backup"]
+    require(re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}", stamp), "invalid backup name")
+    record = read_json(STATE / "receipts" / (stamp + ".json"))
+    require(fingerprint(record) == switch["record_sha256"] and
+            record["release"] == claim["release"] and record["candidate"] == switch["target"]
+            and record["bundle"] == str(BACKUPS / stamp), "switch receipt changed")
+    verify(release, pins, BACKUPS / stamp, record["receipt"])
+    return record["receipt"]
+
+
+def maintenance(pins, config, release, candidate=None, resume_claim=None, new_binaries=None):
     gate = ETC / "maintenance"
     claim = {"release": release.name, "environment": pins["environment"]}
-    if resume:
-        require(read_json(gate) == claim, "maintenance gate differs from the installed release")
+    original = None
+    if resume_claim is not None:
+        claim = resume_claim
         for unit in (HOST, DAEMON):
             require(properties(unit, "ActiveState", "Result") ==
                     {"ActiveState": "inactive", "Result": "success"},
                     "resume requires both workers cleanly stopped")
+        if "switch" in claim:
+            original = switch_receipt(claim, pins, release)
     else:
         running(pins, release)
         idle(pins, config, release)
@@ -932,7 +984,7 @@ def maintenance(pins, config, release, candidate=None, resume=False, new_binarie
         stop(HOST)
     # On resume let the strict export reject a dirty original before any normal DB open.
     record = export(pins, config, release, candidate)
-    if resume:
+    if resume_claim is not None:
         operations = offline(pins, config, release)
     require(record["receipt"]["operation_count"] == operations, "backup operation count differs")
     if candidate:
@@ -940,9 +992,28 @@ def maintenance(pins, config, release, candidate=None, resume=False, new_binarie
             stage(*new_binaries)
         require(fingerprint(binaries(candidate)) == candidate.name, "candidate changed")
         verify(candidate, pins, Path(record["bundle"]), record["receipt"])
+        before = read_json(ETC / "active.json")
+        require(before["release"] == release.name and read_json(gate) == claim,
+                "release or maintenance gate changed during verification")
+        claim["switch"] = {"before": before, "target": candidate.name,
+                           "backup": Path(record["bundle"]).name, "record_sha256": fingerprint(record)}
+        replace_json(gate, claim)
         activate(candidate.name, release.name)
+    if original is not None:
+        require(all(record["receipt"][key] == original[key] for key in
+                    ("controller_revision", "helper_sequence", "operation_count")),
+                "journals changed during interrupted switch")
+        active = read_json(ETC / "active.json")
+        selected = resume_selection(claim, pins, active)
+        require(selected["release"] == release.name and read_json(gate) == claim,
+                "release or maintenance gate changed during resume")
+        if selected != active:
+            # A crash can interrupt the link rename before its directory fsync.
+            sync_dir(LIB)
+            replace_json(ETC / "active.json", selected)
     new_pins, new_config, current = installed()
-    require(new_pins == pins and new_config == config and current == (candidate or release),
+    require(new_pins == pins and new_config == config and current == (candidate or release)
+            and read_json(gate) == claim,
             "installation drift during maintenance")
     gate.unlink()
     sync_dir(ETC)
@@ -968,7 +1039,11 @@ def authorize_backup(args, pins):
 
 
 def operate(args):
-    pins, config, release = installed()
+    resume_claim = None
+    if args.action == "resume":
+        resume_claim = read_json(ETC / "maintenance")
+        require(isinstance(resume_claim, dict), "invalid maintenance gate")
+    pins, config, release = installed(resume_claim=resume_claim)
     if args.action == "check":
         if args.helper_ready:
             helper_ready(release, config, pins["gid"])
@@ -986,14 +1061,23 @@ def operate(args):
                 "admin_ready": resources["owners"][config["binding"]["admin_user"]]["ready"]}
     if args.action in ("backup", "resume"):
         authorize_backup(args, pins)
-        return maintenance(pins, config, release, resume=args.action == "resume")
+        return maintenance(pins, config, release, resume_claim=resume_claim)
 
     running(pins, release)
     idle(pins, config, release)
+    source = None
     if args.action == "upgrade":
         hashes = binaries(args.bin_dir)
         target = fingerprint(hashes)
-        absent(release_path(target))
+        require(target != release.name, "release is already active")
+        dest = release_path(target)
+        # An interrupted switch may have published the entire immutable build.
+        if dest.exists() or dest.is_symlink():
+            trusted(dest, directory=True)
+            require(set(p.name for p in dest.iterdir()) == set(BINS) and binaries(dest) == hashes,
+                    "staged release differs from reviewed binaries")
+        else:
+            source = (args.bin_dir, hashes)
     else:
         target = read_json(ETC / "active.json")["previous"]
         require(target and target == args.release, "rollback restricted to the last release")
@@ -1006,7 +1090,6 @@ def operate(args):
         return dry_run
     require(args.compatible_state and args.external_effects_quiesced,
             "confirm state compatibility and exclusive maintenance window")
-    source = (args.bin_dir, hashes) if args.action == "upgrade" else None
     return maintenance(pins, config, release, release_path(target), new_binaries=source)
 
 

@@ -274,6 +274,31 @@ switches a root-owned symlink to a new release directory named by its digest.
 Repeat the authenticated dashboard and lifecycle checks. A successful bundle
 verification alone cannot prove binary compatibility.
 
+### Recover an interrupted switch
+
+If the operator stops during an upgrade or rollback, keep the maintenance
+window exclusive. Preserve both journals, the maintenance marker, the release
+directories, the backup and its receipt. Inspect service logs and outstanding
+Proxmox tasks. When both services are cleanly stopped, the original journals
+are intact and all external work has settled, use the installed operator.
+
+```sh
+/usr/bin/python3 -I "$OP" resume --external-effects-quiesced
+/usr/bin/python3 -I "$OP" status
+```
+
+Before changing the `current` link, the operator records both approved release
+IDs and the verified backup receipt's digest in the private maintenance marker.
+If the link still selects the original release, resume restarts that release.
+Repeat the reviewed switch to try again. If the link already selects the new
+release, resume completes any missing `active.json` update and starts that
+release. It rechecks the saved backup, takes a fresh verified backup and compares
+the controller revision, helper sequence and operation count before proceeding.
+Check the resulting release ID against your review. Investigate any refusal
+without editing either pointer or removing the marker.
+
+### Roll back a healthy installation
+
 Rollback uses the same process with the **current** journals. Only the
 immediately previous release digest from the original receipt is eligible.
 Confirm that it can read and safely operate on all state written since the

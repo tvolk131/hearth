@@ -775,6 +775,125 @@ class FakeHost(unittest.TestCase):
                          ["backup", "verify", "verify"] * 2)
         self.assertFalse(any(cmd[:2] == ("hearthd", "init") for cmd in self.calls))
 
+    def interrupt_switch(self, command, point):
+        review = m.operate(m.arguments(command))
+        plan = review["plan"]
+        apply = m.arguments(command + ["--apply", review["plan_sha256"], "--compatible-state",
+                                       "--external-effects-quiesced"])
+        activate, replace = m.activate, m.replace_json
+
+        def switch(*args):
+            if point == "before_link":
+                raise InterruptedError
+            activate(*args)
+            if point == "after_metadata":
+                raise InterruptedError
+
+        def publish(path, value):
+            if path == m.ETC / "active.json" and point == "after_link":
+                raise InterruptedError
+            replace(path, value)
+
+        with patch.object(m, "activate", side_effect=switch), \
+                patch.object(m, "replace_json", side_effect=publish), self.assertRaises(InterruptedError):
+            m.operate(apply)
+        self.assertFalse(self.processes)
+        self.assertTrue((m.ETC / "maintenance").is_file())
+        self.assertEqual((m.LIB / "current").readlink().name,
+                         plan["from"] if point == "before_link" else plan["to"])
+        self.assertEqual(m.read_json(m.ETC / "active.json")["release"],
+                         plan["to"] if point == "after_metadata" else plan["from"])
+        return plan
+
+    def resume(self):
+        return m.operate(m.arguments(["resume", "--external-effects-quiesced"]))
+
+    def test_interrupted_upgrade_and_rollback_resume_on_either_side_of_commit(self):
+        initial = self.install()
+        upgrade = ["upgrade", "--bin-dir", str(self.fake_release("v2"))]
+        rollback = ["rollback", "--release", initial]
+        self.operations.append({"status": "verified", "kind": "create_guest", "vm_id": 9201})
+        for point, commands in (("before_link", [upgrade]), ("after_link", [upgrade]),
+                                ("before_link", [rollback]), ("after_link", [rollback]),
+                                ("after_metadata", [upgrade, rollback])):
+            for command in commands:
+                with self.subTest(point=point, action=command[0]):
+                    plan = self.interrupt_switch(command, point)
+                    if point == "after_link":
+                        with self.assertRaisesRegex(m.Refused, "pointer drift"):
+                            m.operate(m.arguments(["check"]))
+                    count = len(self.receipts)
+                    expected = plan["from"] if point == "before_link" else plan["to"]
+                    result = self.resume()
+                    self.assertEqual(result["release"], expected)
+                    self.assertEqual(result["receipt"]["operation_count"], 2)
+                    self.assertEqual(len(self.receipts), count + 1)
+                    self.assertFalse((m.ETC / "maintenance").exists())
+                    self.assertEqual(set(self.processes), {m.HOST, m.DAEMON})
+                    self.assertEqual(m.operate(m.arguments(["status"]))["release"], expected)
+                    if point != "before_link":
+                        self.assertEqual(m.read_json(m.ETC / "active.json")["previous"], plan["from"])
+
+    def test_resume_requires_original_receipt_clean_workers_and_matching_release(self):
+        self.install()
+        plan = self.interrupt_switch(["upgrade", "--bin-dir", str(self.fake_release("v2"))], "after_link")
+        active = m.ETC / "active.json"
+        original = active.read_bytes()
+        receipt = next((m.STATE / "receipts").iterdir())
+        saved = receipt.read_bytes()
+        receipt.write_bytes(m.encoded(dict(m.read_json(receipt), candidate="a" * 64)))
+        with self.assertRaisesRegex(m.Refused, "receipt changed"):
+            self.resume()
+        receipt.write_bytes(saved)
+        self.verify_ok = False
+        with self.assertRaisesRegex(m.Refused, "verification failure"):
+            self.resume()
+        self.verify_ok = True
+        self.processes[m.HOST] = 123
+        with self.assertRaisesRegex(m.Refused, "cleanly stopped"):
+            self.resume()
+        self.processes.clear()
+        active.write_bytes(m.encoded({"release": plan["from"], "previous": "3" * 64}))
+        with self.assertRaisesRegex(m.Refused, "unrecognized interrupted"):
+            self.resume()
+        active.write_bytes(original)
+        key = m.release_path(plan["to"]) / "hearth"
+        binary = key.read_bytes()
+        key.write_bytes(binary + b"changed")
+        with self.assertRaisesRegex(m.Refused, "binary or release pointer drift"):
+            self.resume()
+        key.write_bytes(binary)
+        self.assertEqual(active.read_bytes(), original)
+        self.assertTrue((m.ETC / "maintenance").exists())
+        self.assertEqual(len(self.receipts), 1)
+        self.assertFalse(self.processes)
+        self.assertEqual(self.resume()["release"], plan["to"])
+
+    def test_interrupted_resume_rechecks_journals_and_remains_retryable(self):
+        self.install()
+        plan = self.interrupt_switch(["upgrade", "--bin-dir", str(self.fake_release("v2"))], "after_link")
+        self.operations.append({"status": "verified"})
+        with self.assertRaisesRegex(m.Refused, "journals changed"):
+            self.resume()
+        self.operations.pop()
+        with patch.object(m, "replace_json", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.resume()
+        self.assertFalse(self.processes)
+        self.assertEqual(m.read_json(m.ETC / "active.json")["release"], plan["from"])
+        self.assertEqual(self.resume()["release"], plan["to"])
+
+    def test_interrupted_copy_can_be_staged_again_without_publishing_partial_build(self):
+        initial = self.install()
+        upgrade = ["upgrade", "--bin-dir", str(self.fake_release("v2"))]
+        review = m.operate(m.arguments(upgrade))
+        args = m.arguments(upgrade + ["--apply", review["plan_sha256"], "--compatible-state",
+                                      "--external-effects-quiesced"])
+        with patch.object(m.shutil, "copyfileobj", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            m.operate(args)
+        self.assertFalse(m.release_path(review["plan"]["to"]).exists())
+        self.assertEqual(self.resume()["release"], initial)
+        self.assertEqual(m.operate(args)["candidate"], review["plan"]["to"])
+
     def test_candidate_rejection_keeps_original_binary_and_backup(self):
         initial = self.install()
         self.calls.clear()

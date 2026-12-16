@@ -292,7 +292,9 @@ class DisposableLabTests(unittest.TestCase):
             self.current = dest
             self.active = {"previous": source, "release": target}
         else:
-            self.assertEqual(action, "backup")
+            self.assertIn(action, ("backup", "resume"))
+            if action == "resume" and self.fault != "missing-repair":
+                self.active = {"previous": self.old.release_id, "release": self.new.release_id}
         self.assertIn("--external-effects-quiesced", command)
         receipt = {k: self.pins[k] for k in suite.PIN_FIELDS}
         receipt.update(schema=1, payload_sha256="e" * 64, operation_count=len(self.operations),
@@ -321,6 +323,18 @@ class DisposableLabTests(unittest.TestCase):
             output = "123"
         elif command.startswith("sha256sum"):
             output = MACHINE + "  /etc/machine-id"
+        elif command.startswith(f"python3 -I - {suite.LIB}/hearth_managed.py upgrade "):
+            self.assertEqual(data, suite.INTERRUPT_SWITCH)
+            saved = self.active
+            record = self.operator(command.split("hearth_managed.py ")[1])
+            self.active = saved
+            self.claim = {"release": self.old.release_id, "environment": self.nonce,
+                          "switch": {"before": saved, "target": self.new.release_id,
+                                     "backup": Path(record["bundle"]).name,
+                                     "record_sha256": release.fingerprint(record)}}
+            code = 0 if self.fault == "no-interrupt" else 75
+        elif command == "cat /etc/hearth/maintenance":
+            output = self.claim
         elif command.startswith("python3 -I - "):
             if "debugfs" in data:
                 output = {"schema": "pve-dev-lab-image/1", "recipe": "pve-dev-lab-boot-policy/2",
@@ -460,8 +474,9 @@ class DisposableLabTests(unittest.TestCase):
         self.assertEqual(self.directory.stat().st_mode & 0o777, 0o700)
         self.assertNotIn(SERVER, json.dumps(summary))
         self.assertNotIn(self.nonce, json.dumps(summary))
-        self.assertEqual(self.current, self.old)
-        self.assertEqual(len(self.backups), 3)
+        self.assertEqual(self.current, self.new)
+        self.assertEqual(len(self.backups), 5)
+        self.assertIn("interrupted_upgrade_resumed_with_verified_backups", summary["checks"])
         self.lab.qmp.assert_called_once_with(self.directory, "system_powerdown")
         self.assertEqual(sum("--lab-maintenance-only" in c for c in self.commands), 2 if maintenance else 0)
         self.assertIn("systemctl --no-block reboot", self.commands)
@@ -585,6 +600,18 @@ class DisposableLabTests(unittest.TestCase):
     def test_unclean_shutdown_never_marks_success(self):
         self.fault = "shutdown"
         with self.assertRaisesRegex(RuntimeError, "shut down cleanly"):
+            self.execute(maintenance=True)
+        self.assertFalse(self.summary()["complete"])
+
+    def test_uninterrupted_upgrade_cannot_qualify_recovery(self):
+        self.fault = "no-interrupt"
+        with self.assertRaisesRegex(RuntimeError, "did not stop"):
+            self.execute(maintenance=True)
+        self.assertFalse(self.summary()["complete"])
+
+    def test_resume_must_repair_release_metadata(self):
+        self.fault = "missing-repair"
+        with self.assertRaisesRegex(RuntimeError, "binary switch changed"):
             self.execute(maintenance=True)
         self.assertFalse(self.summary()["complete"])
 

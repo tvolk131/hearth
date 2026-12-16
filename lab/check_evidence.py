@@ -39,6 +39,8 @@ def verify(home, candidate, baseline):
                 f"{suite} did not boot a guest with the expected Proxmox and candidate binaries")
         counts[suite] = len(result["checks"])
     install = summary(home, "install", "managed")
+    require("interrupted_upgrade_resumed_with_verified_backups" in install["checks"],
+            "Installer did not exercise interrupted upgrade recovery")
     require(install["suite"] == "install" and install["outer_accelerator"] == "kvm"
             and install["archive_sha256"] == candidate.sha256 and install["previous_archive_sha256"] == baseline.sha256
             and install["maintenance_only"] is (not nested) and install["nested_guest_boot_verified"] is nested

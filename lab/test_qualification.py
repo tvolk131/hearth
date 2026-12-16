@@ -109,6 +109,7 @@ class EvidenceTests(unittest.TestCase):
         if nested:
             self.put("managed")
         self.put("install", suite="install", outer_accelerator="kvm", maintenance_only=not nested,
+                 checks=["interrupted_upgrade_resumed_with_verified_backups"],
                  archive_sha256="candidate", previous_archive_sha256="baseline",
                  managed_vm_lifecycle_verified=nested, nested_guest_boot_verified=nested)
 
@@ -126,6 +127,7 @@ class EvidenceTests(unittest.TestCase):
         self.prepare(True)
         self.assertIs(self.verify()["managed_guest_qualified"], True)
         for suite, changes in (("controller", {"artifacts_sha256": {}}), ("managed", {"complete": False}),
+                               ("install", {"checks": ["uninterrupted_upgrade"]}),
                                ("managed", {"nested_guest_boot_verified": False}),
                                ("install", {"archive_sha256": "wrong"}), ("install", {"maintenance_only": True})):
             with self.subTest(suite=suite, changes=changes):
