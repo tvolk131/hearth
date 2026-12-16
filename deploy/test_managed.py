@@ -137,6 +137,7 @@ class ConfigTests(unittest.TestCase):
                       "/var/lib/hearth/controller/identity.key /var/lib/hearth/controller/initialized", daemon)
         self.assertIn("CapabilityBoundingSet=\n", daemon)
         self.assertIn("backup --scheduled", backup)
+        self.assertIn("TimeoutStartSec=90min", backup)
         self.assertIn("03:30:00 UTC", timer)
         self.assertIn("Persistent=false", timer)
 
@@ -230,6 +231,7 @@ class FakeHost(unittest.TestCase):
         self.procs = "init /sbin/init"
         self.tasks = []
         self.jobs = {}
+        self.backup_result = "success"
         self.operations = [{"status": "verified"}]
         self.qcow2 = {"format": "qcow2", "virtual-size": 4096 * m.MIB}
         self.facts = {"node": "pve1", "machine_id_sha256": "a" * 64, "pve_version": "fixture",
@@ -305,7 +307,10 @@ class FakeHost(unittest.TestCase):
                 properties = {"FragmentPath": str(m.SYSTEM / unit), "DropInPaths": "",
                               "NeedDaemonReload": "no", "LoadState": "loaded",
                               "ActiveState": "active" if unit in self.processes else "inactive",
-                              "MainPID": self.processes.get(unit, 0), "Result": "success"}
+                              "MainPID": self.processes.get(unit, 0), "Result": "success",
+                              "ExecMainExitTimestamp": ""}
+                if unit == "hearth-backup.service":
+                    properties.update(Result=self.backup_result, ExecMainExitTimestamp="2026-12-16 03:30 UTC")
                 self.assertIn("--all", argv)
                 keys = argv[-2].split("=", 1)[1].split(",")
                 return "\n".join(f"{key}={properties[key]}" for key in reversed(keys))
@@ -666,6 +671,18 @@ class FakeHost(unittest.TestCase):
             ("systemctl", "stop", m.DAEMON), ("systemctl", "stop", m.HOST),
             ("hearth-ops", "backup"), ("hearth-ops", "verify"),
             ("systemctl", "start", m.HOST), ("systemctl", "start", m.DAEMON)])
+        self.backup_result = "exit-code"
+        status = m.operate(m.arguments(["status"]))
+        self.assertEqual(status["scheduled_backup"]["Result"], "exit-code")
+
+    def test_admin_timeout_keeps_verified_services_and_opted_in_timer_enabled(self):
+        self.spec["exclusive_daily_backup_window"] = True
+        with patch.object(m, "wait_for", side_effect=[None, m.Refused("administrator timeout")]), \
+                self.assertRaisesRegex(m.Refused, "administrator timeout"):
+            self.install()
+        self.assertEqual(set(self.processes), {m.HOST, m.DAEMON})
+        self.assertIn(("systemctl", "enable", m.HOST, m.DAEMON), self.calls)
+        self.assertIn(("systemctl", "enable", "--now", m.TIMER), self.calls)
 
     def test_busy_host_refuses_before_stop(self):
         self.install()
@@ -707,6 +724,54 @@ class FakeHost(unittest.TestCase):
         self.assertEqual(m.installed()[2].name, original)
         self.assertFalse((m.ETC / "maintenance").exists())
         self.assertFalse(list(m.BACKUPS.iterdir()))
+
+    def test_busy_after_helper_stop_restores_same_pair_without_export(self):
+        original = self.install()
+        self.calls.clear()
+        def during_stop(*args, **kwargs):
+            result = self.run_command(*args, **kwargs)
+            if args[:3] == ("systemctl", "stop", m.HOST):
+                self.procs = "zfs zfs get available,used"
+            return result
+        m.run.side_effect = during_stop
+        with self.assertRaisesRegex(m.Busy, "storage or VM command"):
+            m.operate(m.arguments(["backup", "--external-effects-quiesced"]))
+        self.assertEqual([x[2] for x in self.calls if x[:2] == ("systemctl", "start")], [m.HOST, m.DAEMON])
+        self.assertEqual(m.operate(m.arguments(["status"]))["release"], original)
+        self.assertFalse((m.ETC / "maintenance").exists())
+        self.assertFalse(list(m.BACKUPS.iterdir()))
+        self.assertFalse(list((m.STATE / "receipts").iterdir()))
+
+    def test_late_busy_does_not_reopen_across_drift(self):
+        self.install()
+        def during_stop(*args, **kwargs):
+            result = self.run_command(*args, **kwargs)
+            if args[:3] == ("systemctl", "stop", m.HOST):
+                self.tasks = [{"upid": "external"}]
+                (m.ETC / "maintenance").write_bytes(m.encoded({}))
+            return result
+        m.run.side_effect = during_stop
+        with self.assertRaisesRegex(m.Refused, "installation drift"):
+            m.operate(m.arguments(["backup", "--external-effects-quiesced"]))
+        self.assertTrue((m.ETC / "maintenance").exists())
+        self.assertFalse(self.processes)
+        self.assertFalse(self.receipts)
+
+    def test_inspection_timeout_leaves_stopped_resumable_pair(self):
+        original = self.install()
+        with patch.object(m, "offline", side_effect=subprocess.TimeoutExpired("inspect-offline", 300)), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            m.operate(m.arguments(["backup", "--external-effects-quiesced"]))
+        self.assertTrue((m.ETC / "maintenance").exists())
+        self.assertFalse(self.processes)
+        self.procs = "zfs zfs get available"
+        with self.assertRaises(m.Busy):
+            self.resume()
+        self.assertFalse(self.processes)
+        self.assertFalse(self.receipts)
+        self.procs = "init /sbin/init"
+        self.assertEqual(self.resume()["release"], original)
+        self.assertEqual(set(self.processes), {m.HOST, m.DAEMON})
 
     def test_verification_failure_keeps_gate_and_resume_rechecks(self):
         self.install()
@@ -914,6 +979,57 @@ class FakeHost(unittest.TestCase):
         self.assertEqual(m.installed()[2].name, initial)
         self.assertFalse(any(cmd[:2] == ("systemctl", "start") for cmd in self.calls))
         self.assertEqual(len(list((m.STATE / "receipts").iterdir())), 1)
+        self.assertEqual(self.resume()["release"], initial)
+        staged = m.release_path(m.fingerprint(m.binaries(Path(upgrade[-1])))) / "hearth"
+        good = staged.read_bytes()
+        staged.write_bytes(good + b"changed")
+        with self.assertRaisesRegex(m.Refused, "staged release differs"):
+            m.operate(m.arguments(upgrade))
+        staged.write_bytes(good)
+        retry = m.operate(m.arguments(upgrade))
+        self.assertEqual(retry["plan_sha256"], token)
+        self.assertEqual(m.operate(m.arguments(upgrade + ["--apply", token, "--compatible-state",
+                                                          "--external-effects-quiesced"]))["candidate"],
+                         retry["plan"]["to"])
+
+    def test_offline_rollback_after_failed_start_is_reviewed_and_preserves_current_journals(self):
+        initial = self.install()
+        upgrade = ["upgrade", "--bin-dir", str(self.fake_release("v2"))]
+        approve = ["--compatible-state", "--external-effects-quiesced"]
+        reviewed = m.operate(m.arguments(upgrade))
+        with patch.object(m, "start_pair", side_effect=m.Refused("new helper failed to start")), \
+                self.assertRaisesRegex(m.Refused, "new helper"):
+            m.operate(m.arguments(upgrade + ["--apply", reviewed["plan_sha256"]] + approve))
+        self.assertFalse(self.processes)
+        self.assertFalse((m.ETC / "maintenance").exists())
+        rollback = ["rollback", "--offline", "--release", initial]
+        with self.assertRaisesRegex(m.Refused, "last release"):
+            m.operate(m.arguments(rollback[:-1] + ["b" * 64]))
+        self.operations.append({"status": "verified"})
+        self.calls.clear()
+        plan = m.operate(m.arguments(rollback))
+        self.assertTrue(plan["plan"]["offline"])
+        self.assertEqual(len(self.receipts), 1)
+        online = dict(plan["plan"])
+        del online["offline"]
+        with self.assertRaisesRegex(m.Refused, "review digest"):
+            m.operate(m.arguments(rollback + ["--apply", m.fingerprint(online)] + approve))
+        apply = m.arguments(rollback + ["--apply", plan["plan_sha256"]] + approve)
+        self.processes[m.HOST] = 123
+        with self.assertRaisesRegex(m.Refused, "cleanly stopped"):
+            m.operate(apply)
+        self.processes.clear()
+        self.tasks = [{"upid": "other"}]
+        with self.assertRaises(m.Busy):
+            m.operate(apply)
+        self.tasks.clear()
+        result = m.operate(apply)
+        self.assertEqual(result["receipt"]["operation_count"], 2)
+        self.assertEqual(result["release"], reviewed["plan"]["to"])
+        self.assertEqual(result["candidate"], initial)
+        self.assertEqual(len(self.receipts), 2)
+        self.assertEqual(m.operate(m.arguments(["status"]))["release"], initial)
+        self.assertEqual([cmd[1] for cmd in self.calls if cmd[0] == "hearth-ops"], ["backup", "verify", "verify"])
 
 
 if __name__ == "__main__":

@@ -285,6 +285,9 @@ class DisposableLabTests(unittest.TestCase):
             target = dest.release_id
             plan = {"action": action, "binary_sha256": dest.binaries, "installation": self.pins,
                     "from": source, "to": target}
+            if "--offline" in command:
+                self.assertEqual(action, "rollback")
+                plan["offline"] = True
             token = release.fingerprint(plan)
             if "--apply" not in command:
                 return {"review_only": True, "plan_sha256": token, "plan": plan}
@@ -474,9 +477,10 @@ class DisposableLabTests(unittest.TestCase):
         self.assertEqual(self.directory.stat().st_mode & 0o777, 0o700)
         self.assertNotIn(SERVER, json.dumps(summary))
         self.assertNotIn(self.nonce, json.dumps(summary))
-        self.assertEqual(self.current, self.new)
-        self.assertEqual(len(self.backups), 5)
+        self.assertEqual(self.current, self.old)
+        self.assertEqual(len(self.backups), 6)
         self.assertIn("interrupted_upgrade_resumed_with_verified_backups", summary["checks"])
+        self.assertIn("reviewed_offline_rollback_preserved_current_journals", summary["checks"])
         self.lab.qmp.assert_called_once_with(self.directory, "system_powerdown")
         self.assertEqual(sum("--lab-maintenance-only" in c for c in self.commands), 2 if maintenance else 0)
         self.assertIn("systemctl --no-block reboot", self.commands)

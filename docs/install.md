@@ -141,8 +141,12 @@ It verifies each peer's UID against root and the dedicated `hearth` account
 selected by `--controller-user hearth`.
 Hearth creates its own control dataset and the administrator's allocation
 and storage entry under the derived `managed-<first eight hex digits>-`
-prefix. The installer checks helper provenance, the new descriptor and the
-running processes before enabling boot. It preserves partial results on error.
+prefix. Once the helper, descriptor and running processes are verified, the
+installer enables both services at boot and activates the backup timer if
+approved. It then waits for the administrator allocation. If this last step
+times out, inspect the service journals and `status` until `admin_ready` is
+true and no work remains unsettled. Keep users off the host until then.
+The installer preserves partial results on error.
 Investigate them in place. Never delete a journal, remove a quarantine marker,
 reuse the namespace or retry initialization over an interrupted install.
 
@@ -203,7 +207,7 @@ pinned managed policy to expand an existing installation.
 
 With `exclusive_daily_backup_window: true` in the approved fresh spec,
 `hearth-backup.timer` runs daily at 03:30 UTC with no missed-run catch-up.
-Reserve the entire window through verified restart, allow at least 45 minutes
+Reserve the entire window through verified restart, allow at least 90 minutes
 and monitor overruns. This is a standing operator assertion that no other
 automation, users or orphan operations can mutate the infrastructure during
 the window. If you cannot guarantee exclusivity, keep scheduling disabled.
@@ -220,12 +224,19 @@ The operator checks unit, identity, policy, binary and image pins, helper jobs,
 active PVE tasks and visible command processes. It blocks concurrent
 maintenance, closes admission by stopping the controller, checks offline
 operation status and rechecks helper work. If work raced the stop it reopens
-the same verified controller and skips that run. Otherwise it stops the helper and uses
+the same verified controller and skips that run. If external activity starts
+during helper shutdown, it verifies the unchanged installation, restarts both
+services and reports a skipped run. An inspection or binding failure instead
+leaves maintenance in effect and attempts a clean helper stop. Once both
+services are stopped and the host is idle, the operator uses
 `hearth-ops backup` and `verify` on both stopped journals with independent
 pins. It starts the helper first, checks health, starts the controller and
 waits for a fresh matching descriptor. Guests stay on their hosts. Process
 and task samples cannot prove external quiescence. Investigate every missed
-or failed run.
+or failed run. When scheduling is enabled, `status` includes the systemd
+service state, result and exit timestamp in `scheduled_backup`. A blank
+timestamp gives no evidence of a completed backup. Check the service journal
+and retained receipts. Queued, running or blocked work prevents a new backup.
 
 Bundles under `/var/backups/hearth` contain **private server keys and
 enrollment history**. They exclude guest disks. Use encrypted off-host storage,
@@ -312,6 +323,32 @@ read -r ROLLBACK_PLAN
   --compatible-state --external-effects-quiesced
 /usr/bin/python3 -I "$OP" status
 ```
+
+### Roll back after a failed service start
+
+If a completed switch left no maintenance marker and the new pair cannot
+start, preserve the logs and diagnose the failure. Confirm the same state
+compatibility and external quiescence as above. Stop the controller first,
+then the helper. Both must be inactive with a successful stop and no main
+process. If a unit failed or the journals may be dirty, investigate before
+proceeding. Do not clear failure indicators to force this check.
+
+```sh
+systemctl stop hearthd.service
+systemctl stop hearth-host.service
+systemctl show -p ActiveState,Result,MainPID hearthd.service hearth-host.service
+read -r PREVIOUS_RELEASE
+/usr/bin/python3 -I "$OP" rollback --offline --release "$PREVIOUS_RELEASE"
+read -r OFFLINE_PLAN
+/usr/bin/python3 -I "$OP" rollback --offline --release "$PREVIOUS_RELEASE" \
+  --apply "$OFFLINE_PLAN" --compatible-state --external-effects-quiesced
+/usr/bin/python3 -I "$OP" status
+```
+
+The offline plan has its own review digest. The installed maintenance tools
+must still be able to export and inspect the stopped journals. The previous
+release must verify that fresh backup before the operator switches binaries.
+Any maintenance marker requires the interrupted maintenance procedure above.
 
 There is no automatic revert on a failed start, restore activation, forced
 unlock or supported replacement of a live database with an older snapshot.

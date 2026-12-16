@@ -647,9 +647,16 @@ def helper_ready(release, config, gid):
 
 
 def stop(name):
-    run("systemctl", "stop", name, timeout=1020)
+    run("systemctl", "stop", name, timeout=1020 if name == HOST else 90)
     require(properties(name, "ActiveState", "Result") ==
             {"ActiveState": "inactive", "Result": "success"}, f"unclean stop of {name}")
+
+
+def require_stopped():
+    for unit in (DAEMON, HOST):
+        require(properties(unit, "ActiveState", "Result", "MainPID") ==
+                {"ActiveState": "inactive", "Result": "success", "MainPID": "0"},
+                "maintenance requires both workers cleanly stopped")
 
 
 def initialize(config, plan, release, uid, gid):
@@ -742,10 +749,10 @@ def install(plan, directory, spec):
         resources = host_response(release, config, "provenance")["resources"]
         return not resources["unsettled_jobs"] and resources["owners"].get(admin, {}).get("ready") is True
 
-    wait_for(ready, "administrator allocation did not settle, inspect the journals", seconds=180)
     run("systemctl", "enable", HOST, DAEMON)
     if pins["exclusive_daily_backup_window"]:
         run("systemctl", "enable", "--now", TIMER)
+    wait_for(ready, "administrator allocation did not settle, inspect the journals and check status", seconds=180)
     return {"installed": pins, "release": release_id, "descriptor": running(pins, release)}
 
 
@@ -896,14 +903,13 @@ def verify(release, pins, bundle, receipt):
     require(checked == receipt, "backup verification receipt differs")
 
 
-def export(pins, config, release, candidate):
+def export(pins, release, candidate):
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex
     for path in (BACKUPS, STATE / "receipts"):
         trusted(path, directory=True)
         private(path, directory=True)
     bundle = BACKUPS / stamp
     absent(bundle)
-    quiescent(config["binding"]["scope"]["node"])
     receipt = decode(run(release / "hearth-ops", "backup", "--controller-dir", STATE / "controller",
                          "--helper-dir", STATE / "helper", "--output", bundle,
                          "--external-effects-quiesced", *pin_args(pins), timeout=600))
@@ -952,39 +958,68 @@ def switch_receipt(claim, pins, release):
     return record["receipt"]
 
 
-def maintenance(pins, config, release, candidate=None, resume_claim=None, new_binaries=None):
+def drain(pins, config, release, gate, claim):
+    """Close admission. A busy host can skip the window before any export."""
+    running(pins, release)
+    idle(pins, config, release)
+    new_file(gate, claim)
+    stop(DAEMON)
+    try:
+        operations = offline(pins, config, release)
+        idle(pins, config, release)
+    except Busy:
+        # Admission raced the stop. Keep the original helper running.
+        try:
+            require(installed() == (pins, config, release) and read_json(gate) == claim,
+                    "installation drift during drain")
+            helper_ready(release, config, pins["gid"])
+        except Exception:
+            stop(HOST)
+            raise
+        gate.unlink()
+        sync_dir(ETC)
+        start_controller(pins, release)
+        raise
+    except Exception:
+        # Inspection or attestation failed. Leave a stopped pair for resume.
+        stop(HOST)
+        raise
+    stop(HOST)
+    try:
+        quiescent(config["binding"]["scope"]["node"])
+    except Busy:
+        # External activity began during helper shutdown. No backup or switch
+        # has begun. Restore only the exact, unchanged, cleanly stopped pair.
+        require_stopped()
+        require(installed() == (pins, config, release) and read_json(gate) == claim,
+                "installation drift after drain")
+        gate.unlink()
+        sync_dir(ETC)
+        start_pair(pins, config, release)
+        raise
+    return operations
+
+
+def maintenance(pins, config, release, candidate=None, resume_claim=None, new_binaries=None,
+                offline_rollback=False):
     gate = ETC / "maintenance"
     claim = {"release": release.name, "environment": pins["environment"]}
     original = None
-    if resume_claim is not None:
-        claim = resume_claim
-        for unit in (HOST, DAEMON):
-            require(properties(unit, "ActiveState", "Result") ==
-                    {"ActiveState": "inactive", "Result": "success"},
-                    "resume requires both workers cleanly stopped")
+    already_stopped = resume_claim is not None or offline_rollback
+    if already_stopped:
+        if offline_rollback:
+            new_file(gate, claim)
+        else:
+            claim = resume_claim
+        require_stopped()
+        quiescent(config["binding"]["scope"]["node"])
         if "switch" in claim:
             original = switch_receipt(claim, pins, release)
     else:
-        running(pins, release)
-        idle(pins, config, release)
-        new_file(gate, claim)
-        stop(DAEMON)
-        try:
-            operations = offline(pins, config, release)
-            idle(pins, config, release)
-        except Busy:
-            # A request raced the admission stop. The helper was never stopped,
-            # so reopen admission on the very same verified pair and skip this run.
-            require(installed() == (pins, config, release), "installation drift during drain")
-            helper_ready(release, config, pins["gid"])
-            gate.unlink()
-            sync_dir(ETC)
-            start_controller(pins, release)
-            raise
-        stop(HOST)
-    # On resume let the strict export reject a dirty original before any normal DB open.
-    record = export(pins, config, release, candidate)
-    if resume_claim is not None:
+        operations = drain(pins, config, release, gate, claim)
+    # Strict export rejects a dirty stopped pair before any normal DB open.
+    record = export(pins, release, candidate)
+    if already_stopped:
         operations = offline(pins, config, release)
     require(record["receipt"]["operation_count"] == operations, "backup operation count differs")
     if candidate:
@@ -1056,15 +1091,23 @@ def operate(args):
         running(pins, release)
         helper_ready(release, config, pins["gid"])
         resources = host_response(release, config, "provenance")["resources"]
+        scheduled = (properties("hearth-backup.service", "ActiveState", "Result", "ExecMainExitTimestamp")
+                     if pins["exclusive_daily_backup_window"] else None)
         return {"pins": pins, "release": release.name,
+                "scheduled_backup": scheduled,
                 "unsettled_jobs": resources["unsettled_jobs"],
                 "admin_ready": resources["owners"][config["binding"]["admin_user"]]["ready"]}
     if args.action in ("backup", "resume"):
         authorize_backup(args, pins)
         return maintenance(pins, config, release, resume_claim=resume_claim)
 
-    running(pins, release)
-    idle(pins, config, release)
+    offline_rollback = args.action == "rollback" and args.offline
+    if offline_rollback:
+        require_stopped()
+        quiescent(config["binding"]["scope"]["node"])
+    else:
+        running(pins, release)
+        idle(pins, config, release)
     source = None
     if args.action == "upgrade":
         hashes = binaries(args.bin_dir)
@@ -1085,12 +1128,15 @@ def operate(args):
         require(fingerprint(hashes) == target, "rollback binary drift")
     plan = {"action": args.action, "from": release.name, "to": target,
             "installation": pins, "binary_sha256": hashes}
+    if offline_rollback:
+        plan["offline"] = True
     dry_run = review(plan, args.apply)
     if dry_run:
         return dry_run
     require(args.compatible_state and args.external_effects_quiesced,
             "confirm state compatibility and exclusive maintenance window")
-    return maintenance(pins, config, release, release_path(target), new_binaries=source)
+    return maintenance(pins, config, release, release_path(target), new_binaries=source,
+                       offline_rollback=offline_rollback)
 
 
 def arguments(argv):
@@ -1122,6 +1168,8 @@ def arguments(argv):
                 cmd.add_argument("--bin-dir", type=Path, required=True)
             else:
                 cmd.add_argument("--release", required=True)
+                cmd.add_argument("--offline", action="store_true",
+                                 help="review or apply rollback with both units cleanly stopped")
             cmd.add_argument("--compatible-state", action="store_true")
             cmd.add_argument("--apply", metavar="PLAN_SHA256")
     return cli.parse_args(argv)

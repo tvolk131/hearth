@@ -462,13 +462,17 @@ done""")
         self.verify_backup(saved, source, target, before)
         return self.read(f"{OP} resume --external-effects-quiesced", timeout=self.timeout)
 
-    def switch(self, action, source, target, *, interrupt=False):
+    def switch(self, action, source, target, *, interrupt=False, offline=False):
         before = self.snapshot()
         selection = (f"upgrade --bin-dir {PACKAGE}/bin" if action == "upgrade"
                      else f"rollback --release {target.release_id}")
-        command = f"{OP} {selection}"
         expected = {"action": action, "from": source.release_id, "to": target.release_id,
                     "installation": self.pins, "binary_sha256": target.binaries}
+        if offline:
+            self.stop()
+            selection += " --offline"
+            expected["offline"] = True
+        command = f"{OP} {selection}"
         token = approve(self.read(command, timeout=300), expected)
         arguments = f"{selection} --apply {token} --compatible-state --external-effects-quiesced"
         if interrupt:
@@ -480,8 +484,12 @@ done""")
         require(self.read("cat /etc/hearth/active.json") ==
                 {"release": target.release_id, "previous": source.release_id}
                 and self.snapshot() == before, "binary switch changed authority, journals or resources")
-        self.check("interrupted_upgrade_resumed_with_verified_backups" if interrupt
-                   else f"reviewed_{action}_retained_journals_devices_and_resources")
+        if interrupt:
+            self.check("interrupted_upgrade_resumed_with_verified_backups")
+        elif offline:
+            self.check("reviewed_offline_rollback_preserved_current_journals")
+        else:
+            self.check(f"reviewed_{action}_retained_journals_devices_and_resources")
 
     def stop(self):
         self.remote("""set -e
@@ -644,6 +652,7 @@ done""", timeout=1100)
         self.verify_quota()
         self.services(self.previous)
         self.switch("upgrade", self.previous, self.package, interrupt=True)
+        self.switch("rollback", self.package, self.previous, offline=True)
         self.stop()
         self.summary["managed_vm_lifecycle_verified"] = not self.maintenance
         self.check("exact_final_inventory_and_clean_worker_stops")
