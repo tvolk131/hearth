@@ -531,7 +531,8 @@ done""", timeout=1100)
     def create(self, actor, public_key):
         request = {"action": "create_vm", "request_id": "guest-" + actor, "name": "lab-" + actor,
                    "owner": None, "disk_mib": 4096, "memory_mib": 1024, "min_memory_mib": 512,
-                   "cores": 2, "guest": {"image_sha256": self.image, "ssh_public_key": public_key}}
+                   "cores": managed_suite.GUEST_CORES,
+                   "guest": {"image_sha256": self.image, "ssh_public_key": public_key}}
         created = self.invoke(actor, request)
         require(created["vm_id"] == VM_IDS[actor] and created["owner"] == actor,
                 "unexpected managed VM assignment")

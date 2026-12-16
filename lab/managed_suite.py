@@ -1,6 +1,7 @@
 """Exercise the real managed backend only inside the disposable guest lab."""
 import json
 import re
+import subprocess
 
 import guest_suite
 import probe_kvm
@@ -10,6 +11,9 @@ from control_suite import policy_request
 CONFIG_PATH = "/etc/pve-dev-controller-managed.json"
 CAPACITY_MIB = 8192
 VM_ID = guest_suite.MANAGED_VM_ID
+# Match the packaged guests and leave headroom on the four-vCPU hypervisor.
+# The separate software-emulated guest-test uses its own CPU allocation.
+GUEST_CORES = 2
 ADDRESS = "10.77.0.11"
 OWNERS = ("erin", "frank", "heidi")
 SMALL_POLICY = {"budget_mib": 128, "min_memory_budget_mib": 256,
@@ -23,6 +27,37 @@ def require_nested_kvm(remote):
     result = remote("python3 -I -", input=probe_kvm.PROBE, text=True, timeout=45)
     if json.loads(result.stdout)["supported"] is not True:
         raise RuntimeError("managed-test requires nested KVM inside the disposable Proxmox VM")
+
+
+def timeout_evidence(remote, nonce, operation, evidence):
+    """Compare the last controller read with independent, read-only lab observations."""
+    report = {}
+    serial = evidence / "guest-serial.log"
+    if serial.exists():
+        report["guest_serial_bytes"] = serial.stat().st_size
+    if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        return report
+    guard = (f'test "$(hostname)" = pve-lab && test "$(cat /etc/pve-dev-lab-id)" = {nonce} && ')
+    try:
+        output = remote(guard + "/usr/local/sbin/hearth-host provenance --socket /run/pve-dev-host/control.sock",
+                        text=True, timeout=15)
+        helper = json.loads(output.stdout)
+        if helper["binding"]["environment"] == nonce:
+            state = helper["resources"]["unsettled_jobs"].get(operation["operation_id"], "settled_or_absent")
+            if state in ("queued", "running", "blocked", "settled_or_absent"):
+                report["helper_job"] = state
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    report.setdefault("helper_job", "unknown")
+    if operation.get("vm_id") == VM_ID:
+        try:
+            output = remote(guard + f"qm status {VM_ID}", text=True, timeout=15)
+            if output.stdout.strip() in ("status: running", "status: stopped"):
+                report["proxmox_vm"] = output.stdout.split()[-1]
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            pass
+        report.setdefault("proxmox_vm", "unknown")
+    return report
 
 
 def validate_pins(nonce, pool_guid, image_sha256):
@@ -139,7 +174,7 @@ def verify_member_vm(invoke, nonce, state, budget=5120):
     expected = {"budget_mib": budget, "allocated_mib": charge, "remaining_mib": budget - charge,
                 "memory_allocated_mib": 1024 if active else 0,
                 "min_memory_allocated_mib": 512 if active else 0,
-                "cores_allocated": guest_suite.GUEST_CORES if active else 0}
+                "cores_allocated": GUEST_CORES if active else 0}
     if view["budget"] != expected or invoke("frank", {"action": "budget"}) != expected:
         raise RuntimeError("managed member resource accounting mismatch")
     return view
@@ -151,12 +186,13 @@ def verify_guest_config(remote, nonce):
     storage = f"managed-{nonce[:8]}-frank:vm-{VM_ID}-"
     if (config["description"].strip() != f"pve-dev-control:{nonce}:frank:{VM_ID}"
             or config["cpu"] != "host" or int(config["kvm"]) != 1 or int(config["protection"]) != 1
+            or int(config["cores"]) != GUEST_CORES or int(config.get("sockets", 1)) != 1
             or "bridge=vmbr77" not in config["net0"].split(",")
             or config["ipconfig0"] != f"ip={ADDRESS}/24,gw=10.77.0.1"
             or config["scsi0"].split(",")[0] != storage + "disk-0"
             or config["ide2"].split(",")[0] != storage + "cloudinit"):
         raise RuntimeError("Proxmox guest differs from the pinned managed profile")
-    return {key: config[key] for key in ("cpu", "kvm", "protection", "net0", "ipconfig0", "scsi0", "ide2")}
+    return {key: config[key] for key in ("cpu", "cores", "kvm", "protection", "net0", "ipconfig0", "scsi0", "ide2")}
 
 
 def verify_final_inventory(remote, config):
@@ -214,10 +250,10 @@ def run(lab, directory, evidence, invoke, operation, remote, timeout, config, id
     if catalog != [{k: v for k, v in image.items() if k != "path"}]:
         raise RuntimeError("member image catalog differs from the pinned Debian derivative")
     key, wrong_key, public_key = guest_suite.guest_keys(lab, directory)
-    summary["guest_vcpus"] = guest_suite.GUEST_CORES
+    summary["guest_vcpus"] = GUEST_CORES
     request = {"action": "create_vm", "request_id": "member-guest", "name": "managed-lab",
                "owner": None, "disk_mib": 4096, "memory_mib": 1024, "min_memory_mib": 512,
-               "cores": guest_suite.GUEST_CORES, "guest": {"image_sha256": digest, "ssh_public_key": public_key}}
+               "cores": GUEST_CORES, "guest": {"image_sha256": digest, "ssh_public_key": public_key}}
     invoke("heidi", {**request, "request_id": "spoof", "owner": "frank"}, "forbidden")
     invoke("frank", {**request, "request_id": "blank", "guest": None}, "invalid")
     foreign_digest = ("0" if digest[0] != "0" else "1") + digest[1:]

@@ -22,6 +22,18 @@ MACHINE = "c" * 64
 
 
 class ManagedSafetyTests(unittest.TestCase):
+    def test_unavailable_timeout_probes_never_mask_failure_or_publish_logs(self):
+        remote = mock.Mock(side_effect=[subprocess.TimeoutExpired("private", 15),
+                                        RuntimeError("private diagnostics")])
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = pathlib.Path(tmp)
+            (evidence / "guest-serial.log").write_bytes(b"secret")
+            result = managed.timeout_evidence(remote, NONCE, {"operation_id": "boot", "vm_id": 9201}, evidence)
+        self.assertEqual(result, {"guest_serial_bytes": 6, "helper_job": "unknown", "proxmox_vm": "unknown"})
+        for call in remote.call_args_list:
+            self.assertIn(NONCE, call.args[0])
+            self.assertEqual(call.kwargs["timeout"], 15)
+
     def test_scope_is_a_single_pinned_disposable_guest(self):
         config = managed.managed_config(NONCE, "111", "222", MACHINE, IMAGE)
         binding = config["binding"]
@@ -112,6 +124,7 @@ class FakeManagedLab(unittest.TestCase):
         self.actions = []
         self.commands = []
         self.fault = None
+        self.elapsed = 0
 
     @contextlib.contextmanager
     def boot(self, directory, nonce, **options):
@@ -182,12 +195,16 @@ class FakeManagedLab(unittest.TestCase):
                 binding["managed"]["scope"]["root_guid"] = "333"
             machines = {} if not self.state else {"9201": {"owner": "frank",
                         "state": "deleted" if self.state == "deleted" else "present"}}
+            pending = {"boot": "running"} if self.fault == "stall" and self.elapsed else {}
             output = {"status": "verified", "binding": binding, "resources": {
-                      "binding": binding, "unsettled_jobs": {}, "machines": machines}}
+                      "binding": binding, "unsettled_jobs": pending, "machines": machines}}
+        elif command.endswith("qm status 9201"):
+            output = "status: running\n"
         elif command.startswith("pvesh get /nodes/pve-lab/qemu/9201/config"):
             storage = f"managed-{self.nonce[:8]}-frank:vm-9201-"
             output = {"description": f"pve-dev-control:{self.nonce}:frank:9201", "cpu": "host",
-                      "kvm": 1, "protection": 1, "net0": "virtio,bridge=vmbr77",
+                      "kvm": 1, "cores": 4 if self.fault == "cores" else 2,
+                      "protection": 1, "net0": "virtio,bridge=vmbr77",
                       "ipconfig0": "ip=10.77.0.11/24,gw=10.77.0.1",
                       "scsi0": storage + "disk-0,size=4G", "ide2": storage + "cloudinit,media=cdrom"}
             if self.fault == "storage":
@@ -248,10 +265,15 @@ class FakeManagedLab(unittest.TestCase):
         elif action == "get_operation":
             if user == "heidi":
                 return "forbidden"
+            if self.fault == "stall" and request["operation_id"] == "boot":
+                self.elapsed = 61
+                return {"status": "running", "step": "start", "error": "private",
+                        "progress": {"completed_steps": 1, "total_steps": 2, "detail": "private"}}
             return {"status": "failed" if self.fault == "failed" else "verified", "step": "done"}
         elif action == "create_user":
             self.assertEqual(user, "erin")
         elif action == "create_vm":
+            self.assertEqual(request["cores"], 2)
             if request["owner"] is not None:
                 return "forbidden"
             self.assertEqual(user, "frank")
@@ -277,7 +299,7 @@ class FakeManagedLab(unittest.TestCase):
             charge = 4305 if active else 0
             budget = {"budget_mib": self.budget, "allocated_mib": charge, "remaining_mib": self.budget - charge,
                       "memory_allocated_mib": 1024 if active else 0, "min_memory_allocated_mib": 512 if active else 0,
-                      "cores_allocated": 4 if active else 0}
+                      "cores_allocated": 2 if active else 0}
             if action == "budget":
                 return budget
             identity = {"user_id": user, "ready": True, "role": "admin" if user == "erin" else "member",
@@ -295,7 +317,8 @@ class FakeManagedLab(unittest.TestCase):
             return view
         else:
             self.fail(f"unexpected RPC {action}")
-        return {"operation_id": request.get("request_id"), "vm_id": 9201}
+        return {"operation_id": request.get("request_id"), "vm_id": 9201,
+                "status": "queued", "step": "intent_committed"}
 
     def exercise(self):
         with mock.patch.object(subprocess, "run", side_effect=self.process), \
@@ -309,6 +332,7 @@ class FakeManagedLab(unittest.TestCase):
         summary = self.summary()
         self.assertTrue(summary["complete"] and summary["nested_guest_boot_verified"])
         self.assertEqual(summary["backend"], "managed")
+        self.assertEqual(summary["guest_vcpus"], 2)
         self.assertTrue(self.evidence.parent.name.startswith("run-managed-"))
         init = next(cmd for cmd in self.commands if "hearthd init" in cmd)
         self.assertIn("--backend managed --managed-config " + managed.CONFIG_PATH, init)
@@ -328,11 +352,27 @@ class FakeManagedLab(unittest.TestCase):
         self.assertFalse(any(c.startswith("python3 - ") for c in self.commands))
         self.assertFalse(self.summary()["complete"])
 
+    def test_start_timeout_reports_last_read_and_never_reissues_start(self):
+        self.fault = "stall"
+        with mock.patch.object(control_suite.time, "monotonic", side_effect=lambda: self.elapsed), \
+                self.assertRaisesRegex(TimeoutError, "did not reach verified"):
+            self.exercise()
+        summary = self.summary()
+        self.assertFalse(summary["complete"])
+        self.assertFalse(summary["nested_guest_boot_verified"])
+        self.assertEqual(self.actions.count(("frank", "start")), 1)
+        self.assertEqual(summary["operation_timeout"], {
+            "operation_id": "boot", "status": "running", "step": "start",
+            "completed_steps": 1, "total_steps": 2, "helper_job": "running",
+            "proxmox_vm": "running", "guest_serial_bytes": 0})
+        self.assertNotIn("intent_committed", summary["error"])
+        self.assertNotIn("private", json.dumps(summary))
+
     def test_drift_leaks_or_failed_cleanup_never_publish_success(self):
         for fault, issue in (("scope", "settled managed binding"), ("devices", "visibility"),
                              ("address", "guest access differs"), ("leak", "leaked"),
                              ("failed", "operation failed"), ("orphan", "unexpected managed"),
-                             ("storage", "pinned managed profile"),
+                             ("storage", "pinned managed profile"), ("cores", "pinned managed profile"),
                              ("reservation", "reservation was not reclaimed"), ("shutdown", "outer shutdown")):
             with self.subTest(fault=fault):
                 self.fault = fault

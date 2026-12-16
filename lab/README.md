@@ -139,7 +139,10 @@ nix develop ./nix --command python3 lab/lab.py managed-test --accel kvm \
 The fixture builds a private root-owned configuration for `hearth-host` and
 `hearthd` with `admin_only_mutations=false`. It pins the machine, pool and
 an 8 GiB reservation at `labpool/pve-dev-managed-<nonce>`. Only the three
-fixture accounts and VM 9201 on isolated `vmbr77` are allowed. The existing
+fixture accounts and VM 9201 on isolated `vmbr77` are allowed. The managed
+guest gets two vCPUs and 1 GiB RAM, matching each packaged installation guest
+and leaving CPU headroom for Proxmox during startup. The harness checks the
+actual CPU configuration and the member's resource accounting. The existing
 pinned Debian derivative provides the `dev` account. Its 3 GiB virtual image
 fits the 4 GiB root volume, which meets the managed catalog minimum.
 
@@ -154,6 +157,9 @@ Look for `complete: true`, `backend: managed` and
 `nested_guest_boot_verified: true` in `.lab/run-managed-*/evidence/summary.json`.
 Successful runs copy evidence to `evidence/real-managed-*/`. Share only
 reviewed evidence files. Keep disks, credentials, seeds and journals private.
+On an operation timeout, `operation_timeout` records the last controller read,
+the helper's pending job state and, for VM 9201, the observed Proxmox power
+state when available. These diagnostics never trigger a second power action.
 The separate `guest-test` exercises the lab backend.
 
 ## Packaged installation

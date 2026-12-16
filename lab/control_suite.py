@@ -309,6 +309,7 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
     def operation(name, result, wanted="verified"):
         deadline = time.monotonic() + timeout
         previous = None
+        current = result
         while time.monotonic() < deadline:
             current = invoke(name, {"action": "get_operation", "operation_id": result["operation_id"]})
             state = (current["status"], current["step"])
@@ -320,7 +321,18 @@ def run(lab, timeout, linux_bin_dir, bootable=False, shrink=False, shrink_prepar
             if current["status"] in ("blocked", "failed", "cancelled"):
                 raise RuntimeError(f"Controller operation {current['status']}: {current}")
             time.sleep(3)
-        raise TimeoutError(f"Controller operation did not reach {wanted}: {result}")
+        # The submission receipt always describes admission. Diagnose the last
+        # read instead, without publishing free-form errors or retrying effects.
+        last = {"operation_id": result["operation_id"], "status": current["status"],
+                "step": current["step"]}
+        for field in ("updated_at", "completed_steps", "total_steps"):
+            value = (current.get("progress") or {}).get(field)
+            if type(value) is int:
+                last[field] = value
+        summary["operation_timeout"] = last
+        if managed:
+            last.update(managed_suite.timeout_evidence(remote, nonce, result, evidence))
+        raise TimeoutError(f"Controller operation did not reach {wanted}: {last}")
 
     def check(name):
         if managed:
